@@ -21,13 +21,35 @@ import {
   resolveArrayElementType,
   typeName,
 } from "../../src/semantic/type-utils.js";
-import type { ElementaryType, IECType } from "../../src/frontend/ast.js";
+import type {
+  ElementaryType,
+  EnumType,
+  IECType,
+  StructType,
+} from "../../src/frontend/ast.js";
 import { buildAST } from "../../src/frontend/ast-builder.js";
 import { parse } from "../../src/frontend/parser.js";
 
 // Helper to create an elementary type
 function elem(name: string): ElementaryType {
   return ELEMENTARY_TYPES[name]!;
+}
+
+function structType(
+  name: string,
+  origin: string,
+  fields: Array<[string, ElementaryType]>,
+): StructType {
+  return {
+    typeKind: "struct",
+    name,
+    origin,
+    fields: new Map(fields),
+  };
+}
+
+function enumType(name: string, origin: string, values: string[]): EnumType {
+  return { typeKind: "enum", name, origin, values };
 }
 
 // Helper to parse ST source and get AST
@@ -232,6 +254,57 @@ describe("type-utils", () => {
 
     it("should reject REAL→INT (real→integer narrowing)", () => {
       expect(isAssignable(elem("INT"), elem("REAL"))).toBe(false);
+    });
+
+    it("accepts one struct object and the same layout in one namespace", () => {
+      const version = structType("VERSION", "CBML", [
+        ["UIMAJOR", elem("UINT")],
+      ]);
+      expect(isAssignable(version, version)).toBe(true);
+      expect(
+        isAssignable(
+          version,
+          structType("VERSION", "CBML", [["UIMAJOR", elem("UINT")]]),
+        ),
+      ).toBe(true);
+    });
+
+    it("rejects a different struct even when the field layout matches", () => {
+      const version = structType("VERSION", "CBML", [
+        ["UIMAJOR", elem("UINT")],
+      ]);
+      const other = structType("OTHER", "CBML", [["UIMAJOR", elem("UINT")]]);
+      const otherLib = structType("VERSION", "OTHER", [
+        ["UIMAJOR", elem("UINT")],
+      ]);
+      expect(isAssignable(other, version)).toBe(false);
+      expect(isAssignable(otherLib, version)).toBe(false);
+    });
+
+    it("rejects a struct whose fields differ", () => {
+      const full = structType("VERSION", "CBML", [
+        ["UIMAJOR", elem("UINT")],
+        ["UIMINOR", elem("UINT")],
+      ]);
+      const short = structType("VERSION", "CBML", [["UIMAJOR", elem("UINT")]]);
+      expect(isAssignable(short, full)).toBe(false);
+    });
+
+    it("accepts the same enumeration and rejects a different one", () => {
+      const error = enumType("ERROR", "CBML", ["NO_ERROR", "TIME_OUT"]);
+      expect(isAssignable(error, error)).toBe(true);
+      expect(
+        isAssignable(
+          error,
+          enumType("ERROR", "CBML", ["NO_ERROR", "TIME_OUT"]),
+        ),
+      ).toBe(true);
+      expect(
+        isAssignable(
+          error,
+          enumType("STATE", "CBML", ["NO_ERROR", "TIME_OUT"]),
+        ),
+      ).toBe(false);
     });
   });
 

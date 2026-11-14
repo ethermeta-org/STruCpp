@@ -25,6 +25,7 @@ import type {
   ElementaryType,
   ReferenceType,
   StructType,
+  EnumType,
   CompilationUnit,
   FunctionBlockDeclaration,
   InterfaceDeclaration,
@@ -48,6 +49,8 @@ import {
   resolveArrayElementType,
   typeName as typeNameUtil,
   isGenericGroupType,
+  QUALIFIED_ENUM_FIELD_COUNT,
+  ENUM_MEMBER_FIELD_COUNT,
   canonicalElementaryName,
   resolveAccessType,
   resolveArrayElementAccessType,
@@ -401,12 +404,68 @@ export class TypeChecker {
    * `event := prog[pos]` where both are a library struct would compare a real
    * StructType against a placeholder elementary and be wrongly rejected.
    */
-  private resolveNamedType(name: string): IECType {
+  private resolveNamedType(name: string, origin?: string): IECType {
+    const elementary = ELEMENTARY_TYPES[name.toUpperCase()];
+    if (elementary) return elementary;
+    const namespace = origin ?? "";
+    if (namespace.length === 0) {
+      return (
+        this.symbolTables.lookupType(name)?.resolvedType ??
+        ({ typeKind: "elementary", name, sizeBits: 0 } as ElementaryType)
+      );
+    }
+    const qualified = this.symbolTables.lookupType(
+      `${namespace}.${name}`,
+    )?.resolvedType;
+    if (qualified !== undefined && !this.isOpenName(qualified))
+      return qualified;
+    const shortSym = this.symbolTables.lookupType(name);
+    const short = shortSym?.resolvedType;
+    if (short !== undefined && !this.isOpenName(short)) {
+      const shortOrigin =
+        this.typeOriginOf(short) || (shortSym?.sourceNamespace ?? "");
+      if (
+        shortOrigin.length === 0 ||
+        shortOrigin.toUpperCase() === namespace.toUpperCase()
+      ) {
+        return short;
+      }
+    }
+    if (qualified !== undefined) return qualified;
+    return { typeKind: "elementary", name, sizeBits: 0 } as ElementaryType;
+  }
+
+  /** A library placeholder `{ name, sizeBits: 0 }` that is not an elementary type. */
+  private isOpenName(type: IECType): boolean {
+    if (type.typeKind !== "elementary") return false;
     return (
-      ELEMENTARY_TYPES[name.toUpperCase()] ??
-      this.symbolTables.lookupType(name)?.resolvedType ??
-      ({ typeKind: "elementary", name, sizeBits: 0 } as ElementaryType)
+      ELEMENTARY_TYPES[(type as ElementaryType).name.toUpperCase()] ===
+      undefined
     );
+  }
+
+  private typeOriginOf(type: IECType | undefined): string {
+    if (type?.typeKind === "struct" || type?.typeKind === "enum") {
+      return (type as StructType | EnumType).origin ?? "";
+    }
+    return "";
+  }
+
+  /**
+   * Namespace that declared `type`. A struct or enum carries `origin`.
+   * An interface placeholder carries it on the type symbol.
+   */
+  private declaredNamespace(
+    typeName: string | undefined,
+    type: IECType | undefined,
+  ): string | undefined {
+    const origin = this.typeOriginOf(type);
+    if (origin.length > 0) return origin;
+    if (typeName === undefined || typeName.length === 0) return undefined;
+    const namespace = this.symbolTables.lookupType(typeName)?.sourceNamespace;
+    return namespace !== undefined && namespace.length > 0
+      ? namespace
+      : undefined;
   }
 
   /**
@@ -423,9 +482,17 @@ export class TypeChecker {
       case "UnaryExpression":
         return this.inferUnaryType(expr, scope);
       case "FunctionCallExpression":
-        return this.inferFunctionCallType(expr, scope);
+        return this.applyResultFields(
+          expr,
+          this.inferFunctionCallType(expr, scope),
+          scope,
+        );
       case "MethodCallExpression":
-        return this.inferMethodCallType(expr, scope);
+        return this.applyResultFields(
+          expr,
+          this.inferMethodCallType(expr, scope),
+          scope,
+        );
       case "ParenthesizedExpression": {
         const inner = this.inferType(expr.expression, scope);
         if (inner) expr.resolvedType = inner;
@@ -528,10 +595,59 @@ export class TypeChecker {
   /**
    * Infer type of a variable expression, including access chain resolution.
    */
+  /**
+   * `Enum.Member` and `Namespace.Enum.Member` are values of that enumeration.
+   * They have to carry the enum type, or an assignment to a different type
+   * is skipped because the right-hand side looks untyped.
+   */
+  private qualifiedEnumValue(
+    expr: VariableExpression,
+    scope: Scope,
+  ): EnumType | undefined {
+    if (expr.subscripts.length > 0 || expr.isDereference) return undefined;
+    if (expr.accessChain?.some((step) => step.kind !== "field"))
+      return undefined;
+    const memberOf = (
+      sym: { kind: string; resolvedType?: IECType } | undefined,
+      member: string | undefined,
+    ): EnumType | undefined => {
+      if (sym?.kind !== "type" || sym.resolvedType?.typeKind !== "enum") {
+        return undefined;
+      }
+      if (member === undefined) return undefined;
+      const enumType = sym.resolvedType as EnumType;
+      const known = enumType.values.some(
+        (value) => value.toUpperCase() === member.toUpperCase(),
+      );
+      return known ? enumType : undefined;
+    };
+    if (expr.fieldAccess.length === ENUM_MEMBER_FIELD_COUNT) {
+      const sym =
+        scope.lookup(expr.name) ?? this.symbolTables.lookupType(expr.name);
+      return memberOf(sym, expr.fieldAccess[0]);
+    }
+    if (
+      expr.fieldAccess.length === QUALIFIED_ENUM_FIELD_COUNT &&
+      scope.lookup(expr.name) === undefined
+    ) {
+      const qualified = `${expr.name}.${expr.fieldAccess[0]}`;
+      return memberOf(
+        this.symbolTables.lookupType(qualified),
+        expr.fieldAccess[1],
+      );
+    }
+    return undefined;
+  }
+
   private inferVariableType(
     expr: VariableExpression,
     scope: Scope,
   ): IECType | undefined {
+    const enumValue = this.qualifiedEnumValue(expr, scope);
+    if (enumValue !== undefined) {
+      expr.resolvedType = enumValue;
+      return enumValue;
+    }
     const symbol = scope.lookup(expr.name);
     if (symbol === undefined) {
       // Don't report error here — Pass 3 undeclared-variable check handles this
@@ -577,8 +693,11 @@ export class TypeChecker {
               writing,
             );
           if (fieldType) {
-            currentTypeName = fieldType;
-            currentType = this.resolveNamedType(fieldType);
+            currentType = this.resolveNamedType(
+              fieldType,
+              this.declaredNamespace(currentTypeName, currentType),
+            );
+            currentTypeName = typeNameUtil(currentType);
           } else {
             // Check if it's a numeric bit access (e.g., var.0)
             if (/^\d+$/.test(step.name)) {
@@ -657,8 +776,11 @@ export class TypeChecker {
                 writing,
               );
             if (fieldType) {
-              currentTypeName = fieldType;
-              currentType = this.resolveNamedType(fieldType);
+              currentType = this.resolveNamedType(
+                fieldType,
+                this.declaredNamespace(currentTypeName, currentType),
+              );
+              currentTypeName = typeNameUtil(currentType);
             } else {
               this.reportMissingMember(currentTypeName, field, expr);
               currentType = undefined;
@@ -802,7 +924,8 @@ export class TypeChecker {
     // Check user-defined functions in symbol tables
     const funcSymbol = this.symbolTables.lookupFunction(expr.functionName);
     if (funcSymbol !== undefined) {
-      let returnType = funcSymbol.returnType;
+      let returnType =
+        this.libraryCompositeReturn(funcSymbol) ?? funcSymbol.returnType;
       // Overloaded standard functions are published in the builtin stdlib
       // manifest with their generic return *constraint* (e.g. NOT -> ANY_BIT,
       // ADD -> ANY_NUM). When the IEC signature says the result type matches
@@ -898,6 +1021,108 @@ export class TypeChecker {
 
     // Unknown function — don't error here, the undeclared-variable pass handles this
     return undefined;
+  }
+
+  /**
+   * A library function's declared return is a name placeholder. When that
+   * name is a struct or enum in the function's namespace, use the registered
+   * type so the consumer variable and the call result compare as one type.
+   */
+  private libraryCompositeReturn(symbol: {
+    returnType: IECType;
+    sourceNamespace?: string;
+  }): IECType | undefined {
+    if (symbol.returnType.typeKind !== "elementary") return undefined;
+    const name = (symbol.returnType as ElementaryType).name;
+    if (ELEMENTARY_TYPES[name.toUpperCase()] !== undefined) return undefined;
+    const resolved = this.resolveNamedType(name, symbol.sourceNamespace);
+    if (resolved.typeKind === "struct" || resolved.typeKind === "enum") {
+      return resolved;
+    }
+    if (resolved.typeKind === "elementary" && !this.isOpenName(resolved)) {
+      return resolved;
+    }
+    return undefined;
+  }
+
+  /**
+   * `Fn().a.b` — walk the call's return type. A missing member names the
+   * type that was walked, the same way an assignment names both sides.
+   */
+  private applyResultFields(
+    expr: FunctionCallExpression | MethodCallExpression,
+    base: IECType | undefined,
+    scope: Scope,
+  ): IECType | undefined {
+    const fields = expr.resultFields;
+    if (fields === undefined || fields.length === 0) return base;
+    if (base !== undefined) expr.resultBaseName = typeNameUtil(base);
+    let current = base;
+    let currentName = current !== undefined ? typeNameUtil(current) : undefined;
+    for (let i = 0; i < fields.length; i++) {
+      const field = fields[i]!;
+      if (currentName === undefined) {
+        this.addError(
+          `Cannot access '${field}' on the call result`,
+          expr.sourceSpan.startLine,
+          expr.sourceSpan.startCol,
+          expr.sourceSpan.file,
+        );
+        delete expr.resolvedType;
+        return undefined;
+      }
+      const fieldType =
+        this.resolveFieldTypeAnywhere(currentName, field) ??
+        this.resolveInterfacePropertyFieldType(
+          currentName,
+          field,
+          expr.sourceSpan,
+          false,
+        );
+      if (fieldType === undefined) {
+        this.addError(
+          `'${currentName}' has no member '${field}'`,
+          expr.sourceSpan.startLine,
+          expr.sourceSpan.startCol,
+          expr.sourceSpan.file,
+        );
+        delete expr.resolvedType;
+        return undefined;
+      }
+      const origin = this.declaredNamespace(currentName, current);
+      current = this.resolveNamedType(fieldType, origin);
+      currentName = typeNameUtil(current);
+      for (const group of expr.resultIndexes?.[i] ?? []) {
+        for (const index of group) this.resolveIndexRead(index, scope);
+        const element =
+          this.ast !== undefined
+            ? resolveArrayElementType(currentName, this.ast)
+            : undefined;
+        if (element !== undefined) {
+          current = this.resolveNamedType(element, origin);
+          currentName = typeNameUtil(current);
+          continue;
+        }
+        if (this.subscriptOfScalar(currentName, current)) {
+          this.addError(
+            `'${currentName}' is not an array`,
+            expr.sourceSpan.startLine,
+            expr.sourceSpan.startCol,
+            expr.sourceSpan.file,
+          );
+          delete expr.resolvedType;
+          return undefined;
+        }
+      }
+    }
+    if (current !== undefined) expr.resolvedType = current;
+    return current;
+  }
+
+  /** A subscript on a struct, enum, or real elementary is not an array access. */
+  private subscriptOfScalar(name: string, type: IECType | undefined): boolean {
+    if (type?.typeKind === "struct" || type?.typeKind === "enum") return true;
+    return ELEMENTARY_TYPES[name.toUpperCase()] !== undefined;
   }
 
   /**
@@ -1005,7 +1230,38 @@ export class TypeChecker {
       return undefined;
     }
     if (!method.returnType) return undefined;
-    return this.resolveNamedType(method.returnType.name);
+    return this.resolveNamedType(
+      method.returnType.name,
+      this.libraryNamespaceOfMethod(typeName, method),
+    );
+  }
+
+  /** Namespace of the library block or interface that declares `method`. */
+  private libraryNamespaceOfMethod(
+    typeName: string,
+    method: MethodDeclaration,
+  ): string | undefined {
+    for (const fb of fbLineage(typeName, this.fbLookup)) {
+      if (!fb.methods.includes(method)) continue;
+      const namespace = this.symbolTables.lookupFunctionBlock(
+        fb.name,
+      )?.sourceNamespace;
+      return namespace !== undefined && namespace.length > 0
+        ? namespace
+        : undefined;
+    }
+    for (const iface of this.symbolTables.libraryInterfaces()) {
+      if (!iface.methods.includes(method)) continue;
+      const dot = iface.name.indexOf(".");
+      if (dot > 0) return iface.name.slice(0, dot);
+      const namespace = this.symbolTables.lookupType(
+        iface.name,
+      )?.sourceNamespace;
+      return namespace !== undefined && namespace.length > 0
+        ? namespace
+        : undefined;
+    }
+    return undefined;
   }
 
   /**

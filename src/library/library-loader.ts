@@ -29,6 +29,7 @@ import type {
 import { DuplicateSymbolError } from "../semantic/symbol-table.js";
 import type {
   ElementaryType,
+  EnumType,
   Expression,
   FunctionBlockDeclaration,
   IECType,
@@ -828,6 +829,153 @@ function storeQualifiedLibrarySymbol(
 }
 
 /**
+ * The type a consumer sees for one manifest entry.
+ * A struct or enum records `origin` so two libraries that reuse a name
+ * stay distinct. Field types that are themselves library types stay
+ * name placeholders; `resolveNamedType` turns the name back into the
+ * registered struct or enum at the use site.
+ */
+function isOpenLibraryName(type: IECType): boolean {
+  if (type.typeKind !== "elementary") return false;
+  const name = (type as ElementaryType).name.toUpperCase();
+  return ELEMENTARY_TYPES[name] === undefined;
+}
+
+function compositeOrigin(type: IECType): string {
+  if (type.typeKind === "struct" || type.typeKind === "enum") {
+    return (type as { origin?: string }).origin ?? "";
+  }
+  return "";
+}
+
+/**
+ * `TYPE Alias : Base` takes Base's type. Elementary bases resolve immediately.
+ * A composite base may itself be an alias, so callers repeat until stable.
+ */
+function libraryAliasBase(
+  baseName: string,
+  namespace: string,
+  symbolTables: SymbolTables,
+): IECType | undefined {
+  const elementary = ELEMENTARY_TYPES[baseName.toUpperCase()];
+  if (elementary) return elementary;
+  const keys =
+    namespace.length > 0 ? [`${namespace}.${baseName}`, baseName] : [baseName];
+  for (const key of keys) {
+    const sym = symbolTables.lookupType(key);
+    const resolved = sym?.resolvedType;
+    if (resolved === undefined || isOpenLibraryName(resolved)) continue;
+    if (!key.includes(".")) {
+      const origin = compositeOrigin(resolved) || (sym?.sourceNamespace ?? "");
+      if (
+        namespace.length > 0 &&
+        origin.length > 0 &&
+        origin.toUpperCase() !== namespace.toUpperCase()
+      ) {
+        continue;
+      }
+    }
+    return resolved;
+  }
+  return undefined;
+}
+
+function assignLibraryResolvedType(
+  symbolTables: SymbolTables,
+  namespace: string,
+  name: string,
+  resolved: IECType,
+): void {
+  const keys = namespace.length > 0 ? [`${namespace}.${name}`, name] : [name];
+  for (const key of keys) {
+    const sym = symbolTables.globalScope.lookupLocal(key);
+    if (sym?.kind !== "type") continue;
+    if (
+      namespace.length > 0 &&
+      (sym.sourceNamespace ?? "").toUpperCase() !== namespace.toUpperCase()
+    ) {
+      continue;
+    }
+    sym.resolvedType = resolved;
+  }
+}
+
+function bindLibraryAliases(
+  manifest: LibraryManifest,
+  symbolTables: SymbolTables,
+): void {
+  const aliases = manifest.types.filter(
+    (t) =>
+      t.kind === "alias" && t.baseType !== undefined && t.baseType.length > 0,
+  );
+  for (let pass = 0; pass < aliases.length; pass++) {
+    let bound = 0;
+    for (const alias of aliases) {
+      const key =
+        manifest.namespace.length > 0
+          ? `${manifest.namespace}.${alias.name}`
+          : alias.name;
+      const current = symbolTables.lookupType(key)?.resolvedType;
+      if (current !== undefined && !isOpenLibraryName(current)) continue;
+      const base = libraryAliasBase(
+        alias.baseType ?? "",
+        manifest.namespace,
+        symbolTables,
+      );
+      if (base === undefined) continue;
+      assignLibraryResolvedType(
+        symbolTables,
+        manifest.namespace,
+        alias.name,
+        base,
+      );
+      bound++;
+    }
+    if (bound === 0) return;
+  }
+}
+
+function libraryResolvedType(t: LibraryTypeEntry, namespace: string): IECType {
+  const origin = namespace.length > 0 ? namespace : undefined;
+  if (t.kind === "struct" && t.fields) {
+    const structType: StructType = {
+      typeKind: "struct",
+      name: t.name,
+      ...(origin !== undefined ? { origin } : {}),
+      fields: new Map<string, IECType>(
+        t.fields.map((f) => [
+          f.name,
+          ELEMENTARY_TYPES[f.type.toUpperCase()] ??
+            ({
+              typeKind: "elementary",
+              name: f.type,
+              sizeBits: 0,
+            } as ElementaryType),
+        ]),
+      ),
+    };
+    return structType;
+  }
+  if (t.kind === "enum") {
+    const enumType: EnumType = {
+      typeKind: "enum",
+      name: t.name,
+      ...(origin !== undefined ? { origin } : {}),
+      values: (t.members ?? []).map((member) => member.name),
+    };
+    return enumType;
+  }
+  return (
+    ELEMENTARY_TYPES[t.name.toUpperCase()] ??
+    ({
+      typeKind: "elementary",
+      name: t.name,
+      sizeBits: 0,
+    } as ElementaryType)
+  );
+}
+
+/**
  * Register a library's symbols into the compiler's symbol tables.
  * This makes library functions, FBs, types, and interfaces available
  * for semantic analysis.
@@ -885,32 +1033,10 @@ export function registerLibrarySymbols(
 
   // Register types
   for (const t of manifest.types) {
-    // For a struct with exported fields, register a real StructType carrying its
-    // member types, so member access on a dependency struct (e.g. `MATH.PI`)
-    // resolves to the field's type rather than staying untyped.
-    const resolvedType: IECType =
-      t.kind === "struct" && t.fields
-        ? ({
-            typeKind: "struct",
-            name: t.name,
-            fields: new Map<string, IECType>(
-              t.fields.map((f) => [
-                f.name,
-                ELEMENTARY_TYPES[f.type.toUpperCase()] ??
-                  ({
-                    typeKind: "elementary",
-                    name: f.type,
-                    sizeBits: 0,
-                  } as ElementaryType),
-              ]),
-            ),
-          } as StructType)
-        : (ELEMENTARY_TYPES[t.name.toUpperCase()] ??
-          ({
-            typeKind: "elementary",
-            name: t.name,
-            sizeBits: 0,
-          } as ElementaryType));
+    // Structs keep their fields. Enumerations keep their members. Both carry
+    // the library namespace so a consumer variable and a library function
+    // result name the same type. Anything else stays an elementary placeholder.
+    const resolvedType = libraryResolvedType(t, manifest.namespace);
 
     defineLibrarySymbol(
       symbolTables,
@@ -940,6 +1066,7 @@ export function registerLibrarySymbols(
       manifest.name,
     );
   }
+  bindLibraryAliases(manifest, symbolTables);
 
   // Register function blocks. Instances expose the interface (inputs/outputs/inouts), which is also what the
   // debugger shows. `locals` serve RETAIN and blocks that EXTEND the library block.

@@ -58,6 +58,7 @@ import {
   arrayDimSize,
   arrayTotalSize,
   propertyTypesEqual,
+  QUALIFIED_ENUM_FIELD_COUNT,
   formatPropertyType,
   interfaceClosureClashes,
   type ArrayShape,
@@ -4007,6 +4008,62 @@ export class SemanticAnalyzer {
   }
 
   /**
+   * `Namespace.Enum.Member` is a variable with two fields, and the
+   * namespace is not a declared name. Rewrite it to `Namespace.Enum`
+   * plus the member so codegen emits `Namespace::Enum::Member`.
+   */
+  private rewriteQualifiedLibraryEnum(
+    expr: VariableExpression,
+    scope: Scope,
+  ): boolean {
+    if (expr.fieldAccess.length !== QUALIFIED_ENUM_FIELD_COUNT) return false;
+    if (expr.subscripts.length > 0 || expr.isDereference) return false;
+    if (expr.accessChain?.some((step) => step.kind !== "field")) return false;
+    if (scope.lookup(expr.name)) return false;
+    const typeFields = expr.fieldAccess;
+    const typeName = typeFields[0]!;
+    const member = typeFields[1]!;
+    const qualified = `${expr.name}.${typeName}`;
+    const sym = this.symbolTables.globalScope.lookup(qualified);
+    if (sym?.kind !== "type" || sym.resolvedType?.typeKind !== "enum") {
+      return false;
+    }
+    const enumType = sym.resolvedType as EnumType;
+    if (
+      !enumType.values.some(
+        (value) => value.toUpperCase() === member.toUpperCase(),
+      )
+    ) {
+      this.addError(
+        `'${member}' is not a member of '${qualified}'`,
+        expr.sourceSpan.startLine,
+        expr.sourceSpan.startCol,
+        expr.sourceSpan.file,
+      );
+    }
+    const ns = sym.sourceNamespace ?? expr.name;
+    expr.name = `${ns}.${sym.name}`;
+    expr.fieldAccess = [member];
+    expr.accessChain = [{ kind: "field", name: member }];
+    return true;
+  }
+
+  /** Index expressions on `Fn().field[i]`. */
+  private checkResultIndexes(
+    indexes: Expression[][][] | undefined,
+    scope: Scope,
+    ctx: UndeclaredVarContext,
+  ): void {
+    for (const groups of indexes ?? []) {
+      for (const group of groups) {
+        for (const index of group) {
+          this.checkExpressionForUndeclaredVars(index, scope, ctx);
+        }
+      }
+    }
+  }
+
+  /**
    * Recursively check an expression for undeclared variable usage.
    */
   private checkExpressionForUndeclaredVars(
@@ -4017,6 +4074,7 @@ export class SemanticAnalyzer {
     switch (expr.kind) {
       case "VariableExpression":
         if (this.rewriteQualifiedLibraryVariable(expr, scope)) break;
+        if (this.rewriteQualifiedLibraryEnum(expr, scope)) break;
         this.checkNameDeclared(expr.name, scope, ctx, expr.sourceSpan);
         // Reject member access on a type-level symbol (FB / program / type).
         // Resolves the bug where `RED_YELLOW_GREEN.GREENTIME := …` is
@@ -4093,12 +4151,14 @@ export class SemanticAnalyzer {
         for (const arg of expr.arguments) {
           this.checkExpressionForUndeclaredVars(arg.value, scope, ctx);
         }
+        this.checkResultIndexes(expr.resultIndexes, scope, ctx);
         break;
       case "MethodCallExpression":
         this.checkExpressionForUndeclaredVars(expr.object, scope, ctx);
         for (const arg of expr.arguments) {
           this.checkExpressionForUndeclaredVars(arg.value, scope, ctx);
         }
+        this.checkResultIndexes(expr.resultIndexes, scope, ctx);
         break;
       case "BinaryExpression":
         this.checkExpressionForUndeclaredVars(expr.left, scope, ctx);
@@ -4158,7 +4218,10 @@ export class SemanticAnalyzer {
     if (!sym) return; // undeclared — separate diagnostic from checkNameDeclared
 
     if (expr.typedLiteral) {
-      if (sym.kind === "type" && sym.resolvedType?.typeKind === "enum") return;
+      if (sym.kind === "type" && sym.resolvedType?.typeKind === "enum") {
+        this.rejectUnknownEnumMember(expr, sym.resolvedType as EnumType);
+        return;
+      }
       const member = expr.fieldAccess[0] ?? "";
       const hint = /^[0-9A-F_]+$/i.test(member)
         ? `; did you mean '16#${member}' or '${expr.name}#16#${member}'?`
@@ -4180,12 +4243,42 @@ export class SemanticAnalyzer {
     // shared between two enums.  Only flag non-enum type symbols
     // (STRUCT, ARRAY, SUBRANGE, …) where bare `.member` is
     // genuinely invalid.
-    else if (sym.kind === "type" && sym.resolvedType?.typeKind !== "enum")
-      noun = "type";
+    else if (sym.kind === "type" && sym.resolvedType?.typeKind === "enum") {
+      this.rejectUnknownEnumMember(expr, sym.resolvedType as EnumType);
+      return;
+    } else if (sym.kind === "type") noun = "type";
     if (noun === null) return;
 
     this.addError(
       `Cannot access members of ${noun} '${expr.name}' directly — declare a variable of type '${expr.name}' first.`,
+      expr.sourceSpan.startLine,
+      expr.sourceSpan.startCol,
+      expr.sourceSpan.file,
+    );
+  }
+
+  /**
+   * An empty member list means the manifest recorded none. An identifier
+   * that is not in the list is rejected here, including that empty list.
+   */
+  private rejectUnknownEnumMember(
+    expr: VariableExpression,
+    enumType: EnumType,
+  ): void {
+    const member = expr.fieldAccess[0];
+    if (member === undefined) return;
+    if (
+      enumType.values.some(
+        (value) => value.toUpperCase() === member.toUpperCase(),
+      )
+    ) {
+      return;
+    }
+    const typeLabel = enumType.origin
+      ? `${enumType.origin}.${enumType.name}`
+      : expr.name;
+    this.addError(
+      `'${member}' is not a member of '${typeLabel}'`,
       expr.sourceSpan.startLine,
       expr.sourceSpan.startCol,
       expr.sourceSpan.file,

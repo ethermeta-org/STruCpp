@@ -29,6 +29,7 @@ import type {
   ReferenceKind,
   TypeReference,
   AccessStep,
+  StructType,
   ExternalCodePragma,
   MethodDeclaration,
   InterfaceDeclaration,
@@ -83,7 +84,7 @@ import {
   functionBlockLookup,
   type FunctionBlockLookup,
 } from "../semantic/fb-lineage.js";
-import { lineageMembers } from "../ast-utils.js";
+import { callResultIndexExpressions, lineageMembers } from "../ast-utils.js";
 import { wrapReferenceChain } from "./reference-types.js";
 import { TypeCodeGenerator, IEC_TO_CPP_VAR_TYPE } from "./type-codegen.js";
 import {
@@ -1017,13 +1018,21 @@ export class CodeGenerator {
         this.knownStructTypes.add(`${sourceNamespace}.${t.name}`.toUpperCase());
       }
       if (t.kind === "enum") {
-        // Members are not available in the manifest, but we only need to
-        // know the type IS an enum for :: emission in generateVariableExpression
-        if (!this.enumTypeMembers.has(nameUpper)) {
-          this.enumTypeMembers.set(nameUpper, new Set());
+        // The key is enough for `Enum::Member` emission. Members are checked
+        // in the analyzer against the registered enumeration.
+        this.noteEnumType(t.name);
+        if (sourceNamespace) {
+          this.noteEnumType(`${sourceNamespace}.${t.name}`);
         }
       }
       this.knownStructTypes.add(nameUpper);
+    }
+  }
+
+  private noteEnumType(name: string): void {
+    const key = name.toUpperCase();
+    if (!this.enumTypeMembers.has(key)) {
+      this.enumTypeMembers.set(key, new Set());
     }
   }
 
@@ -2618,8 +2627,6 @@ export class CodeGenerator {
     method: MethodDeclaration,
     className: string,
   ): void {
-    const returnsInterface =
-      !!method.returnType && this.isInterfaceType(method.returnType.name);
     const returnType = this.methodReturnCpp(method);
     const params = this.generateMethodParamList(method);
 
@@ -2652,7 +2659,7 @@ export class CodeGenerator {
 
     // Merge FB scope + method scope so FB member types are visible (same pattern as properties)
     this.enterScope(this.currentFBVarBlocks, method.varBlocks);
-    if (returnsInterface && method.returnType) {
+    if (method.returnType) {
       this.currentScopeVarTypes.set(
         method.name.toUpperCase(),
         method.returnType.name,
@@ -2925,12 +2932,10 @@ export class CodeGenerator {
       this.emit(`    ${retType} ${funcName}_result;`);
       this.currentFunctionName = func.name;
       this.enterScope(func.varBlocks);
-      if (this.isInterfaceType(func.returnType.name)) {
-        this.currentScopeVarTypes.set(
-          func.name.toUpperCase(),
-          func.returnType.name,
-        );
-      }
+      this.currentScopeVarTypes.set(
+        func.name.toUpperCase(),
+        func.returnType.name,
+      );
 
       // Declare local variables (VAR, VAR_TEMP) — same pattern as method locals
       for (const block of func.varBlocks) {
@@ -3657,7 +3662,10 @@ export class CodeGenerator {
       case "FunctionCallStatement": {
         if (stmt.call.kind === "MethodCallExpression") {
           this.emit(
-            `${indent}${this.generateMethodCallExpression(stmt.call)};`,
+            `${indent}${this.withResultFields(
+              this.generateMethodCallExpression(stmt.call),
+              stmt.call,
+            )};`,
           );
         } else {
           const fbType = this.getFBInvocationType(
@@ -3678,7 +3686,10 @@ export class CodeGenerator {
               ...stmt.call,
               arguments: filteredArgs,
             };
-            const callExpr = this.generateFunctionCallExpression(modifiedCall);
+            const callExpr = this.withResultFields(
+              this.generateFunctionCallExpression(modifiedCall),
+              modifiedCall,
+            );
             this.emitEnEnoWrapper(indent, enExpr, enoVar, (bi) => {
               this.emit(`${bi}${callExpr};`);
             });
@@ -3857,7 +3868,10 @@ export class CodeGenerator {
         ...stmt.value,
         arguments: filteredArgs,
       };
-      const callExpr = this.generateFunctionCallExpression(modifiedCall);
+      const callExpr = this.withResultFields(
+        this.generateFunctionCallExpression(modifiedCall),
+        modifiedCall,
+      );
       this.emitEnEnoWrapper(indent, enExpr, enoVar, (bi) => {
         this.emit(`${bi}${target} = ${callExpr};`);
       });
@@ -4395,11 +4409,13 @@ export class CodeGenerator {
         case "MethodCallExpression":
           visit(e.object);
           e.arguments.forEach((a) => visit(a.value));
+          callResultIndexExpressions(e).forEach(visit);
           out.push(e);
           return;
         case "FunctionCallExpression": {
           visit(e.instance);
           e.arguments.forEach((a) => visit(a.value));
+          callResultIndexExpressions(e).forEach(visit);
           const upper = e.functionName.toUpperCase();
           const pure =
             this.stdRegistry.lookup(upper) !== undefined ||
@@ -4431,9 +4447,15 @@ export class CodeGenerator {
       case "ParenthesizedExpression":
         return `(${this.generateExpression(expr.expression)})`;
       case "FunctionCallExpression":
-        return this.generateFunctionCallExpression(expr);
+        return this.withResultFields(
+          this.generateFunctionCallExpression(expr),
+          expr,
+        );
       case "MethodCallExpression":
-        return this.generateMethodCallExpression(expr);
+        return this.withResultFields(
+          this.generateMethodCallExpression(expr),
+          expr,
+        );
       case "RefExpression":
         return `REF(${this.generateExpression(expr.operand)})`;
       case "DrefExpression":
@@ -4535,6 +4557,99 @@ export class CodeGenerator {
       default:
         return String(expr.value);
     }
+  }
+
+  /**
+   * `.field` and `[…]` on a call result. Member names follow the same
+   * mangling and property reads as a variable of `resultBaseName`.
+   */
+  private withResultFields(
+    code: string,
+    expr: FunctionCallExpression | MethodCallExpression,
+  ): string {
+    const fields = expr.resultFields;
+    if (fields === undefined || fields.length === 0) return code;
+    const baseName = expr.resultBaseName;
+    if (baseName === undefined || baseName.length === 0) {
+      return this.appendUnscopedResultFields(code, expr);
+    }
+    const key = baseName.toUpperCase();
+    const saved = this.currentScopeVarTypes.get(key);
+    this.currentScopeVarTypes.set(key, baseName);
+    const rendered = this.generateAccessChain(
+      code,
+      this.resultAccessChain(expr),
+      key,
+    );
+    if (saved === undefined) this.currentScopeVarTypes.delete(key);
+    else this.currentScopeVarTypes.set(key, saved);
+    return rendered;
+  }
+
+  private resultAccessChain(
+    expr: FunctionCallExpression | MethodCallExpression,
+  ): AccessStep[] {
+    const fields = expr.resultFields ?? [];
+    const chain: AccessStep[] = [];
+    for (let i = 0; i < fields.length; i++) {
+      chain.push({ kind: "field", name: fields[i]! });
+      for (const group of expr.resultIndexes?.[i] ?? []) {
+        chain.push({ kind: "subscript", indices: group });
+      }
+    }
+    return chain;
+  }
+
+  /** Used when type checking did not record the call's result type. */
+  private appendUnscopedResultFields(
+    code: string,
+    expr: FunctionCallExpression | MethodCallExpression,
+  ): string {
+    let out = code;
+    const fields = expr.resultFields ?? [];
+    for (let i = 0; i < fields.length; i++) {
+      out += `.${fields[i]}`;
+      for (const group of expr.resultIndexes?.[i] ?? []) {
+        const args = group.map((index) => this.generateExpression(index));
+        if (args.length > 1) out += `.at(${args.join(", ")})`;
+        else if (args.length === 1) out += `.at(${args[0]})`;
+      }
+    }
+    return out;
+  }
+
+  /** `Enum.Member` or `Namespace.Enum.Member`, one field and no subscript. */
+  private isEnumMemberAccess(
+    expr: VariableExpression,
+    nameUpper: string,
+  ): boolean {
+    if (!this.enumTypeMembers.has(nameUpper)) return false;
+    if (expr.subscripts.length > 0 || expr.isDereference) return false;
+    const chain = expr.accessChain;
+    if (chain !== undefined && chain.length > 0) {
+      return chain.length === 1 && chain[0]!.kind === "field";
+    }
+    return expr.fieldAccess.length === 1;
+  }
+
+  /** `ERROR.TIME_OUT` → `ERROR::TIME_OUT`, or `CBML::ERROR::TIME_OUT` for a library enum. */
+  private emitEnumMemberAccess(expr: VariableExpression): string {
+    const chain = expr.accessChain;
+    const member =
+      chain !== undefined && chain.length === 1 && chain[0]!.kind === "field"
+        ? chain[0]!.name
+        : (expr.fieldAccess[0] ?? "");
+    const sym = this._symbolTables?.lookupType(expr.name);
+    const dot = expr.name.indexOf(".");
+    const nsFromName = dot > 0 ? expr.name.slice(0, dot) : undefined;
+    const ns = emittedCppNamespace(nsFromName ?? sym?.sourceNamespace);
+    const typeName =
+      sym?.kind === "type"
+        ? sym.name
+        : dot > 0
+          ? expr.name.slice(dot + 1)
+          : expr.name;
+    return ns ? `${ns}::${typeName}::${member}` : `${typeName}::${member}`;
   }
 
   /**
@@ -4704,17 +4819,9 @@ export class CodeGenerator {
     }
 
     // Enum qualified access: TrafficState.RED → TrafficState::RED
-    if (this.enumTypeMembers.has(nameUpper)) {
-      if (
-        expr.accessChain &&
-        expr.accessChain.length === 1 &&
-        expr.accessChain[0]!.kind === "field"
-      ) {
-        return `${expr.name}::${expr.accessChain[0]!.name}`;
-      }
-      if (expr.fieldAccess.length === 1) {
-        return `${expr.name}::${expr.fieldAccess[0]}`;
-      }
+    // Library form: CBML.ERROR.TIME_OUT → CBML::ERROR::TIME_OUT
+    if (this.isEnumMemberAccess(expr, nameUpper)) {
+      return this.emitEnumMemberAccess(expr);
     }
 
     return this.renderAccessTail(result, expr, nameUpper);
@@ -6680,9 +6787,33 @@ export class CodeGenerator {
       if (result) return result;
     }
     // Fallback: check library FB field types
-    return this.libraryFBFieldTypes.get(
+    const fbField = this.libraryFBFieldTypes.get(
       `${typeName.toUpperCase()}.${memberName.toUpperCase()}`,
     );
+    if (fbField !== undefined) return fbField;
+    return this.libraryStructFieldType(typeName, memberName);
+  }
+
+  /** A field type recorded on a library struct, short or `Namespace.Name`. */
+  private libraryStructFieldType(
+    typeName: string,
+    memberName: string,
+  ): string | undefined {
+    const keys = [typeName];
+    const dot = typeName.lastIndexOf(".");
+    if (dot > 0) keys.push(typeName.slice(dot + 1));
+    const memberUpper = memberName.toUpperCase();
+    for (const key of keys) {
+      const resolved = this._symbolTables?.lookupType(key)?.resolvedType;
+      if (resolved?.typeKind !== "struct") continue;
+      const fields = (resolved as StructType).fields;
+      for (const [fieldName, fieldType] of fields) {
+        if (fieldName.toUpperCase() === memberUpper) {
+          return (fieldType as { name?: string }).name;
+        }
+      }
+    }
+    return undefined;
   }
 
   /**

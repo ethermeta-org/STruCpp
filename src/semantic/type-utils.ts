@@ -597,6 +597,12 @@ export function matchesConstraint(
   return categories.includes(constraint as TypeCategory);
 }
 
+/** `Namespace.Enum.Member` is a root name plus this many fields. */
+export const QUALIFIED_ENUM_FIELD_COUNT = 2;
+
+/** `Enum.Member` is the type name plus this many fields. */
+export const ENUM_MEMBER_FIELD_COUNT = 1;
+
 // =============================================================================
 // Type Compatibility
 // =============================================================================
@@ -638,8 +644,68 @@ export function isAssignable(target: IECType, source: IECType): boolean {
     return isAssignable(tRef.referencedType, sRef.referencedType);
   }
 
-  // For other types (struct, array, FB), require exact match
+  if (target.typeKind === "struct" && source.typeKind === "struct") {
+    return structTypesAssignable(target as StructType, source as StructType);
+  }
+  if (target.typeKind === "enum" && source.typeKind === "enum") {
+    return enumTypesAssignable(target as EnumType, source as EnumType);
+  }
+
+  // For other types (array, FB), require exact match
   return JSON.stringify(target) === JSON.stringify(source);
+}
+
+/** Library namespace stamped on a struct or enum, or empty for a unit-local type. */
+function typeOrigin(type: { origin?: string }): string {
+  return (type.origin ?? "").toUpperCase();
+}
+
+function sameName(a: string, b: string): boolean {
+  return a.toUpperCase() === b.toUpperCase();
+}
+
+/**
+ * Two structs are the same type when they share a name, a declaring
+ * namespace, and a field-wise type. `JSON.stringify` cannot see `Map`
+ * entries, so a name-only compare would accept a different layout.
+ */
+function structTypesAssignable(
+  target: StructType,
+  source: StructType,
+): boolean {
+  if (target === source) return true;
+  if (!sameName(target.name, source.name)) return false;
+  if (typeOrigin(target) !== typeOrigin(source)) return false;
+  if (target.fields.size !== source.fields.size) return false;
+  for (const [name, field] of target.fields) {
+    const other = structField(source.fields, name);
+    if (other === undefined || !isAssignable(field, other)) return false;
+  }
+  return true;
+}
+
+function structField(
+  fields: Map<string, IECType>,
+  name: string,
+): IECType | undefined {
+  const direct = fields.get(name);
+  if (direct !== undefined) return direct;
+  const upper = name.toUpperCase();
+  for (const [key, value] of fields) {
+    if (key.toUpperCase() === upper) return value;
+  }
+  return undefined;
+}
+
+function enumTypesAssignable(target: EnumType, source: EnumType): boolean {
+  if (target === source) return true;
+  if (!sameName(target.name, source.name)) return false;
+  if (typeOrigin(target) !== typeOrigin(source)) return false;
+  if (target.values.length !== source.values.length) return false;
+  for (let i = 0; i < target.values.length; i++) {
+    if (!sameName(target.values[i]!, source.values[i]!)) return false;
+  }
+  return true;
 }
 
 /**
@@ -1200,10 +1266,18 @@ export function typeName(type: IECType): string {
       return (type as ElementaryType).name;
     case "array":
       return "ARRAY";
-    case "struct":
-      return (type as StructType).name;
-    case "enum":
-      return (type as EnumType).name;
+    case "struct": {
+      const structType = type as StructType;
+      return structType.origin
+        ? `${structType.origin}.${structType.name}`
+        : structType.name;
+    }
+    case "enum": {
+      const enumType = type as EnumType;
+      return enumType.origin
+        ? `${enumType.origin}.${enumType.name}`
+        : enumType.name;
+    }
     case "reference":
       return `REF_TO ${typeName((type as ReferenceType).referencedType)}`;
     case "functionBlock":

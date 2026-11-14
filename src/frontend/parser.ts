@@ -1293,6 +1293,27 @@ export class STParser extends CstParser {
   }
 
   /**
+   * `.field` after a call, not `.method(`.
+   * `GetLibVersion().uiMajor` and `NS.GetLibVersion().uiMajor`.
+   */
+  private isCallResultFieldAhead(): boolean {
+    return (
+      this.LA(1).tokenType === tokens.Dot &&
+      this.isIdentifierOrKeywordToken(this.LA(2).tokenType) &&
+      this.LA(3)?.tokenType !== tokens.LParen
+    );
+  }
+
+  /** `.name(` — a chained method, not a field of the call result. */
+  private isChainedMethodAhead(): boolean {
+    return (
+      this.LA(1).tokenType === tokens.Dot &&
+      this.isIdentifierOrKeywordToken(this.LA(2).tokenType) &&
+      this.LA(3)?.tokenType === tokens.LParen
+    );
+  }
+
+  /**
    * Lookahead helper: does an invocation of a subscripted function block
    * instance start here (`units[0](…)`, `grid[i, j]()`)?
    *
@@ -1397,6 +1418,10 @@ export class STParser extends CstParser {
       this.SUBRULE(this.argumentList);
     });
     this.CONSUME(tokens.RParen);
+    this.MANY({
+      GATE: () => this.isCallResultFieldAhead(),
+      DEF: () => this.SUBRULE(this.callResultField),
+    });
   });
 
   /**
@@ -1901,8 +1926,14 @@ export class STParser extends CstParser {
     });
     this.CONSUME(tokens.RParen);
     // Method chaining: .method2(args).method3(args)...
-    this.MANY(() => {
-      this.SUBRULE(this.chainedMethodCall);
+    // Gated so `.field` (no parenthesis) is a result field, not a failed chain.
+    this.MANY({
+      GATE: () => this.isChainedMethodAhead(),
+      DEF: () => this.SUBRULE(this.chainedMethodCall),
+    });
+    this.MANY2({
+      GATE: () => this.isCallResultFieldAhead(),
+      DEF: () => this.SUBRULE(this.callResultField),
     });
   });
 
@@ -2068,6 +2099,29 @@ export class STParser extends CstParser {
       this.SUBRULE(this.argumentList);
     });
     this.CONSUME(tokens.RParen);
+    this.MANY({
+      GATE: () => this.isCallResultFieldAhead(),
+      DEF: () => this.SUBRULE(this.callResultField),
+    });
+  });
+
+  /** One `[index, …]` after a call-result field. */
+  public callResultIndex = this.RULE("callResultIndex", () => {
+    this.CONSUME(tokens.LBracket);
+    this.AT_LEAST_ONE_SEP({
+      SEP: tokens.Comma,
+      DEF: () => this.SUBRULE(this.expression),
+    });
+    this.CONSUME(tokens.RBracket);
+  });
+
+  /** One `.name` after a call, then the same `[…]` a variable allows. Not a method. */
+  public callResultField = this.RULE("callResultField", () => {
+    this.CONSUME(tokens.Dot);
+    this.SUBRULE(this.identifierOrKeyword);
+    this.MANY(() => {
+      this.SUBRULE(this.callResultIndex);
+    });
   });
 
   /**

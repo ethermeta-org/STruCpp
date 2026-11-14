@@ -938,6 +938,9 @@ export function compileLibrary(
           })),
         );
       }
+      if (t.definition.kind === "TypeReference") {
+        entry.baseType = t.definition.name;
+      }
       if (t.definition.kind === "EnumDefinition") {
         entry.members = t.definition.members.map((m) => {
           const value =

@@ -17,6 +17,11 @@ only when nothing in that library clashes).
 | Different library, same namespace: registration throws `DuplicateSymbolError` (qualification cannot tell them apart) | `defineLibrarySymbol` |
 | Builtin elementary names (`TIME`, …) stay owned by the compiler. A library symbol with the same bare name is not a clash | `defineLibrarySymbol` when the existing symbol has no `sourceNamespace` |
 | C++ `namespace NS { … }` plus `using namespace NS` when no emitted name clashes; otherwise `using NS::Name` only for the unambiguous names | `src/backend/codegen.ts` `libraryCppNamespace`, the header and cpp wraps that call it, `emitLibraryUsingDirectives` |
+| A library function, method, or struct field whose type is a bare name resolves in that library's namespace before a same-spelled local type | `type-checker.ts` `resolveNamedType`; `library-loader.ts` `bindLibraryAliases` |
+| `TYPE Alias : Base` in a library is the base type, elementary or composite | `library-compiler.ts` writes `baseType`; `bindLibraryAliases` |
+| `Fn().field` uses the same C++ member name as a variable: a type-name collision is `field_`, an interface property is `get_field()` | `codegen.ts` `withResultFields` |
+| `Fn().field[i]` is a subscript of that result field | `parser.ts` `callResultIndex` |
+| `Enum#Member` and `Enum.Member` both require the member to be in the recorded list. An empty list accepts none | `analyzer.ts` `rejectUnknownEnumMember` |
 
 Product libraries:
 

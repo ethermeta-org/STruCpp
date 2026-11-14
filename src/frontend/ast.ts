@@ -71,6 +71,8 @@ export interface StructType extends IECType {
   typeKind: "struct";
   name: string;
   fields: Map<string, IECType>;
+  /** Library namespace that declared this struct. Absent for a unit-local type. */
+  origin?: string;
 }
 
 /**
@@ -80,6 +82,8 @@ export interface EnumType extends IECType {
   typeKind: "enum";
   name: string;
   values: string[];
+  /** Library namespace that declared this enumeration. Absent for a unit-local type. */
+  origin?: string;
 }
 
 /**
@@ -759,6 +763,15 @@ export interface FunctionCallExpression extends TypedNode {
    * emitted against.
    */
   instance?: Expression;
+  /** Fields read from the call result: `Fn().field.other`. */
+  resultFields?: string[];
+  /**
+   * Bracket groups after each `resultFields` entry. The outer index matches
+   * that array. Omitted when no result field is subscripted.
+   */
+  resultIndexes?: Expression[][][];
+  /** Type name of the call result before `resultFields`. Codegen member names use it. */
+  resultBaseName?: string;
 }
 
 /**
@@ -770,6 +783,15 @@ export interface MethodCallExpression extends TypedNode {
   object: Expression; // The expression to call the method on
   methodName: string;
   arguments: Argument[];
+  /** Fields read from the call result: `inst.method().field`. */
+  resultFields?: string[];
+  /**
+   * Bracket groups after each `resultFields` entry. The outer index matches
+   * that array. Omitted when no result field is subscripted.
+   */
+  resultIndexes?: Expression[][][];
+  /** Type name of the call result before `resultFields`. Codegen member names use it. */
+  resultBaseName?: string;
 }
 
 /**

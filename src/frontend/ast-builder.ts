@@ -259,6 +259,48 @@ function getIdentifierOrKeywordImage(node: CstNode): string {
   return "";
 }
 
+/**
+ * `.field` steps on a call, plus each field's `[…]` groups.
+ * `buildIndex` lowers one index expression.
+ */
+function withResultFields<
+  T extends FunctionCallExpression | MethodCallExpression,
+>(
+  expr: T,
+  children: CstChildren,
+  buildIndex: (node: CstNode) => Expression | undefined,
+): T {
+  const names: string[] = [];
+  const indexes: Expression[][][] = [];
+  let anyIndex = false;
+  for (const fieldNode of getAllNodes(children.callResultField)) {
+    const fieldChildren = fieldNode.children as CstChildren;
+    const id = getFirstNode(fieldChildren.identifierOrKeyword);
+    if (!id) continue;
+    names.push(getIdentifierOrKeywordImage(id));
+    const groups: Expression[][] = [];
+    for (const indexNode of getAllNodes(fieldChildren.callResultIndex)) {
+      const exprs = getAllNodes(
+        (indexNode.children as CstChildren).expression,
+      ).flatMap((node) => {
+        const built = buildIndex(node);
+        return built === undefined ? [] : [built];
+      });
+      if (exprs.length > 0) {
+        groups.push(exprs);
+        anyIndex = true;
+      }
+    }
+    indexes.push(groups);
+  }
+  if (names.length === 0) return expr;
+  return {
+    ...expr,
+    resultFields: names,
+    ...(anyIndex ? { resultIndexes: indexes } : {}),
+  };
+}
+
 /** The type name of a `dataType` CST node, without its reference prefixes or length. */
 function dataTypeName(node: CstNode): string | undefined {
   const nameNode = getFirstNode(
@@ -3446,7 +3488,9 @@ export class ASTBuilder {
       result = this.buildChainedCall(chainNode, result, node);
     }
 
-    return result;
+    return withResultFields(result, children, (index) =>
+      this.buildExpression(index),
+    );
   }
 
   /**
@@ -3483,13 +3527,17 @@ export class ASTBuilder {
         args.push(this.buildArgument(argNode));
       }
     }
-    return {
-      kind: "MethodCallExpression",
-      sourceSpan: nodeToSourceSpan(node),
-      object,
-      methodName,
-      arguments: args,
-    };
+    return withResultFields(
+      {
+        kind: "MethodCallExpression",
+        sourceSpan: nodeToSourceSpan(node),
+        object,
+        methodName,
+        arguments: args,
+      },
+      children,
+      (index) => this.buildExpression(index),
+    );
   }
 
   /**
@@ -3511,12 +3559,16 @@ export class ASTBuilder {
       }
     }
 
-    return {
-      kind: "FunctionCallExpression",
-      sourceSpan: nodeToSourceSpan(node),
-      functionName,
-      arguments: args,
-    };
+    return withResultFields(
+      {
+        kind: "FunctionCallExpression",
+        sourceSpan: nodeToSourceSpan(node),
+        functionName,
+        arguments: args,
+      },
+      children,
+      (index) => this.buildExpression(index),
+    );
   }
 
   /**

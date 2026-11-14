@@ -91,6 +91,17 @@ export function isEnEnoArgument(arg: Argument): boolean {
  * Filter EN/ENO out of an argument list. Returns the user-supplied arguments
  * that the function's declared parameters should be matched against.
  */
+/** Index expressions written after a call result's fields. */
+export function callResultIndexExpressions(expr: {
+  resultIndexes?: Expression[][][];
+}): Expression[] {
+  const indexes: Expression[] = [];
+  for (const groups of expr.resultIndexes ?? []) {
+    for (const group of groups) indexes.push(...group);
+  }
+  return indexes;
+}
+
 export function stripEnEno(args: Argument[]): Argument[] {
   return args.filter((a) => !isEnEnoArgument(a));
 }
@@ -665,13 +676,17 @@ function getChildren(node: ASTNode): ASTNode[] {
     case "FunctionCallExpression": {
       const fce = node as FunctionCallExpression;
       if (fce.instance) children.push(fce.instance);
-      children.push(...fce.arguments);
+      children.push(...fce.arguments, ...callResultIndexExpressions(fce));
       break;
     }
 
     case "MethodCallExpression": {
       const mce = node as MethodCallExpression;
-      children.push(mce.object, ...mce.arguments);
+      children.push(
+        mce.object,
+        ...mce.arguments,
+        ...callResultIndexExpressions(mce),
+      );
       break;
     }
 
