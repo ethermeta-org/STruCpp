@@ -750,6 +750,7 @@ export class SemanticAnalyzer {
                 isExternal: false,
                 isGlobal: true,
                 isRetain: block.isRetain,
+                ...(block.isPersistent ? { isPersistent: true } : {}),
                 address: decl.address,
               });
             }
@@ -813,6 +814,7 @@ export class SemanticAnalyzer {
                 isExternal: block.blockType === "VAR_EXTERNAL",
                 isGlobal: block.blockType === "VAR_GLOBAL",
                 isRetain: block.isRetain,
+                ...(block.isPersistent ? { isPersistent: true } : {}),
                 address: decl.address,
               });
 
@@ -3759,6 +3761,7 @@ export class SemanticAnalyzer {
 
     // Interfaces — methods (return type + parameters), EXTENDS
     for (const iface of ast.interfaces) {
+      if (iface.library !== undefined) continue;
       if (iface.extends) {
         for (const baseName of iface.extends) {
           if (!this.isKnownType(baseName)) {

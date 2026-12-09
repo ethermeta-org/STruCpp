@@ -285,6 +285,12 @@ export interface CompileResult {
   debugTableCpp?: string;
 
   /**
+   * Per-project online-change layout metadata and migration entrypoint.
+   * Write to `generated_online_change.cpp` alongside `generated_debug.cpp`.
+   */
+  onlineChangeCpp?: string;
+
+  /**
    * Editor-side manifest mapping variable paths to (arrayIdx, elemIdx)
    * addresses. Serialize to `debug-map.json`. See debug-table-gen.ts.
    */

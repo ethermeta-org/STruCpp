@@ -112,6 +112,10 @@ export interface LibraryVarType {
   /** The declaring block was `VAR RETAIN`: retained in every instance, whether
    *  or not the instance itself was declared RETAIN. */
   retain?: true;
+  /** The declaring block was `VAR PERSISTENT`: placed in persistent_vars[]. */
+  persistent?: true;
+  /** The declaring block was `VAR NON_RETAIN`: opts out of inherited RETAIN/PERSISTENT. */
+  nonRetain?: true;
   /** CODESYS attribute pragmas written before the variable's declaration. */
   attributes?: LibraryAttribute[];
   /** The name as written, when it differs from `name` (the compiler upper-cases identifiers). */

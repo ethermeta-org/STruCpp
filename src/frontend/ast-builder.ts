@@ -844,8 +844,8 @@ export class ASTBuilder {
     else if (children.VAR_INST) blockType = "VAR_INST";
 
     const isConstant = !!children.CONSTANT;
-    // PERSISTENT is RETAIN here — see the note on `VarBlock.isRetain`.
-    const isRetain = !!children.RETAIN || !!children.PERSISTENT;
+    const isPersistent = !!children.PERSISTENT;
+    const isRetain = !!children.RETAIN || isPersistent;
     const isNonRetain = !!children.NON_RETAIN;
 
     const declarations: VarDeclaration[] = [];
@@ -859,6 +859,7 @@ export class ASTBuilder {
       blockType,
       isConstant,
       isRetain,
+      ...(isPersistent ? { isPersistent: true } : {}),
       isNonRetain,
       declarations,
     };
@@ -1460,8 +1461,8 @@ export class ASTBuilder {
     else if (children.VAR_TEMP) blockType = "VAR_TEMP";
 
     const isConstant = !!children.CONSTANT;
-    // PERSISTENT is RETAIN here — see the note on `VarBlock.isRetain`.
-    const isRetain = !!children.RETAIN || !!children.PERSISTENT;
+    const isPersistent = !!children.PERSISTENT;
+    const isRetain = !!children.RETAIN || isPersistent;
     const isNonRetain = !!children.NON_RETAIN;
 
     const declarations: VarDeclaration[] = [];
@@ -1475,6 +1476,7 @@ export class ASTBuilder {
       blockType,
       isConstant,
       isRetain,
+      ...(isPersistent ? { isPersistent: true } : {}),
       isNonRetain,
       declarations,
     };

@@ -323,6 +323,8 @@ function serializeLocal(
   );
   if (block.isConstant) entry.readOnly = true;
   if (block.isRetain) entry.retain = true;
+  if (block.isPersistent) entry.persistent = true;
+  if (block.isNonRetain) entry.nonRetain = true;
   return entry;
 }
 

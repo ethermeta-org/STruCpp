@@ -1037,15 +1037,22 @@ export function compile(
   // if projectModel or symbolTables are missing (malformed input), we still
   // return the primary compile output; the debug artifacts are just omitted.
   let debugTableCpp: string | undefined;
+  let onlineChangeCpp: string | undefined;
   let debugMap: DebugMapV2 | undefined;
   if (pipeline.projectModel && pipeline.symbolTables) {
     const dbg = generateDebugTable(
       pipeline.ast,
       pipeline.projectModel,
       pipeline.symbolTables,
-      { md5: pipeline.mergedOptions.md5 ?? "" },
+      {
+        md5: pipeline.mergedOptions.md5 ?? "",
+        ...(pipeline.mergedOptions.globalConstants !== undefined
+          ? { globalConstants: pipeline.mergedOptions.globalConstants }
+          : {}),
+      },
     );
     debugTableCpp = dbg.debugTableCpp;
+    onlineChangeCpp = dbg.onlineChangeCpp;
     debugMap = dbg.debugMap;
 
     // A RETAIN the walk could not follow all the way down is a WARNING, not an
@@ -1146,6 +1153,7 @@ export function compile(
       ? { resolvedLibraries: pipeline.allArchives }
       : {}),
     ...(debugTableCpp !== undefined ? { debugTableCpp } : {}),
+    ...(onlineChangeCpp !== undefined ? { onlineChangeCpp } : {}),
     ...(debugMap !== undefined ? { debugMap } : {}),
   };
 }

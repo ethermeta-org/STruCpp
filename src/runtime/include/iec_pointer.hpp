@@ -279,7 +279,7 @@ public:
         return ptr_;
     }
 
-    const pointer_type operator->() const {
+    pointer_type operator->() const {
         if (ptr_ == nullptr) {
 #if STRUCPP_HAS_EXCEPTIONS
             throw NullReferenceException();
@@ -393,6 +393,12 @@ public:
      */
     IECVar<T>& target() noexcept { return *ptr_; }
     const IECVar<T>& target() const noexcept { return *ptr_; }
+
+    /**
+     * Raw pointer access for online-change inspection and relocation (safe if unbound).
+     */
+    pointer_type raw_ptr() const noexcept { return ptr_; }
+    void bind_raw(pointer_type p) noexcept { ptr_ = p; }
 
     // =========================================================================
     // Operators

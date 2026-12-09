@@ -34,6 +34,7 @@ import { isElementaryType } from "../semantic/type-registry.js";
 import { evalIntConst, MAX_TYPE_ALIAS_DEPTH } from "../semantic/type-utils.js";
 import { formatArrayElementAccess } from "./codegen-utils.js";
 import { mangledMemberName, methodNamesByBlock } from "./member-mangling.js";
+import { generateOnlineChangeSection } from "./online-change-gen.js";
 
 // ---------------------------------------------------------------------------
 // Type tags — MUST match TypeTag enum in runtime/include/debug_table.hpp.
@@ -81,6 +82,9 @@ export const LEAF_FLAG_READONLY = 1 << 0;
 /** Mirrors LEAF_FLAG_RETAIN in runtime/include/debug_table.hpp. */
 export const LEAF_FLAG_RETAIN = 1 << 1;
 
+/** Mirrors LEAF_FLAG_PERSISTENT in runtime/include/debug_table.hpp. */
+export const LEAF_FLAG_PERSISTENT = 1 << 2;
+
 /** How a reference kind reads in a "not debuggable" warning. */
 const REFERENCE_KIND_TEXT: Record<string, string> = {
   pointer_to: "a POINTER TO",
@@ -105,12 +109,18 @@ function arrayOfReferencesReason(kind: string): string {
  */
 function applyBlockFlags(
   inherited: number,
-  block: { isConstant: boolean; isRetain: boolean; isNonRetain: boolean },
+  block: {
+    isConstant: boolean;
+    isRetain: boolean;
+    isPersistent?: boolean | undefined;
+    isNonRetain: boolean;
+  },
 ): number {
   let flags = inherited;
   if (block.isConstant) flags |= LEAF_FLAG_READONLY;
-  if (block.isRetain) flags |= LEAF_FLAG_RETAIN;
-  if (block.isNonRetain) flags &= ~LEAF_FLAG_RETAIN;
+  if (block.isPersistent) flags |= LEAF_FLAG_PERSISTENT | LEAF_FLAG_RETAIN;
+  else if (block.isRetain) flags |= LEAF_FLAG_RETAIN;
+  if (block.isNonRetain) flags &= ~(LEAF_FLAG_RETAIN | LEAF_FLAG_PERSISTENT);
   return flags;
 }
 
@@ -162,6 +172,7 @@ function flagsLiteral(flags: number): string {
   const names: string[] = [];
   if (flags & LEAF_FLAG_READONLY) names.push("LEAF_FLAG_READONLY");
   if (flags & LEAF_FLAG_RETAIN) names.push("LEAF_FLAG_RETAIN");
+  if (flags & LEAF_FLAG_PERSISTENT) names.push("LEAF_FLAG_PERSISTENT");
   return names.length > 0 ? names.join(" | ") : "0";
 }
 
@@ -289,6 +300,11 @@ export interface DebugLeaf {
    * holds thousands of leaves and the flag is rare.
    */
   retain?: true;
+  /**
+   * Present and `true` for a leaf declared `PERSISTENT` (or inherited from a
+   * persistent function-block instance). Omitted otherwise.
+   */
+  persistent?: true;
 }
 
 /**
@@ -402,6 +418,17 @@ export interface DebugMapV2 {
    */
   retainLayoutHash?: string;
   /**
+   * Persistent leaves in walk order. Stored in persistent.dat and matched by
+   * (path, type) across cold resets and downloads rather than by layout hash.
+   */
+  persistentVars?: Array<{
+    arrayIdx: number;
+    elemIdx: number;
+    path: string;
+    type: TagName;
+    size: number;
+  }>;
+  /**
    * POU names in first-appearance order inside the compilation unit. The index
    * is `pou_id`. Omitted on a production compile (no statement probes).
    */
@@ -417,6 +444,8 @@ export interface DebugMapV2 {
 export interface DebugTableResult {
   /** Contents for generated_debug.cpp (ready to write to disk). */
   debugTableCpp: string;
+  /** Contents for generated_online_change.cpp (online-change layout + migrate entrypoint). */
+  onlineChangeCpp?: string;
   /** Structured manifest for the editor (ready to JSON.stringify). */
   debugMap: DebugMapV2;
   /** Any leaves that couldn't be classified (unsupported type construct,
@@ -444,9 +473,13 @@ export interface DebugTableGenOptions {
   /** MD5 to embed in the debug map. Caller computes over (program.st,
    *  strucpp version, projectModel) so the editor can detect staleness. */
   md5?: string;
+  /** Compile-time integer constants for symbolic STRING(CONST) sizing. */
+  globalConstants?: Record<string, number>;
 }
 
-const DEFAULTS: Required<Omit<DebugTableGenOptions, "md5">> = {
+const DEFAULTS: Required<
+  Omit<DebugTableGenOptions, "md5" | "globalConstants">
+> = {
   maxEntriesPerArray: 8000,
   configGlobalName: "g_config",
 };
@@ -526,6 +559,15 @@ export function generateDebugTable(
     size: number;
     tagName: TagName;
   }> = [];
+  /** Persistent leaves in walk order — tracked separately from retain_vars[]. */
+  const persistentVars: Array<{
+    arrayIdx: number;
+    elemIdx: number;
+    path: string;
+    type: TagName;
+    size: number;
+    tagName: TagName;
+  }> = [];
   const skipped: Array<{ path: string; reason: string }> = [];
   const INTERFACE_ARRAY_REASON =
     "each element is an interface variable, which holds a reference to an instance the debugger cannot show or write.";
@@ -583,8 +625,9 @@ export function generateDebugTable(
       size,
       ...(flags & LEAF_FLAG_READONLY ? { readOnly: true as const } : {}),
       ...(flags & LEAF_FLAG_RETAIN ? { retain: true as const } : {}),
+      ...(flags & LEAF_FLAG_PERSISTENT ? { persistent: true as const } : {}),
     });
-    if (flags & LEAF_FLAG_RETAIN) {
+    if (flags & (LEAF_FLAG_RETAIN | LEAF_FLAG_PERSISTENT)) {
       const key = iecName.toUpperCase();
       const retainSize =
         key === "STRING"
@@ -592,13 +635,24 @@ export function generateDebugTable(
           : key === "WSTRING"
             ? RETAIN_WSTRING_WIDTH
             : size;
-      retainVars.push({
-        arrayIdx: arrIdx,
-        elemIdx,
-        path,
-        size: retainSize,
-        tagName,
-      });
+      if (flags & LEAF_FLAG_PERSISTENT) {
+        persistentVars.push({
+          arrayIdx: arrIdx,
+          elemIdx,
+          path,
+          type: tagName,
+          size: retainSize,
+          tagName,
+        });
+      } else {
+        retainVars.push({
+          arrayIdx: arrIdx,
+          elemIdx,
+          path,
+          size: retainSize,
+          tagName,
+        });
+      }
     }
   };
 
@@ -701,11 +755,11 @@ export function generateDebugTable(
             path,
             reason: `declared ${name}(${typeRef.maxLength}): the debugger needs the length as a number`,
           });
-        } else if ((flags & LEAF_FLAG_RETAIN) === 0) {
+        } else if ((flags & (LEAF_FLAG_RETAIN | LEAF_FLAG_PERSISTENT)) === 0) {
           addLeaf(path, cppExpr, name, flags, typeRef.maxLength);
           return;
         }
-        if ((flags & LEAF_FLAG_RETAIN) !== 0) {
+        if ((flags & (LEAF_FLAG_RETAIN | LEAF_FLAG_PERSISTENT)) !== 0) {
           incomplete.push({
             path,
             fatal: true,
@@ -899,10 +953,11 @@ export function generateDebugTable(
       // Library block locals (manifest `locals`) are walked only when the
       // instance is RETAINed, or for members the library declared VAR RETAIN;
       // otherwise the block stays a black box to the debugger.
-      const instanceRetained = (flags & LEAF_FLAG_RETAIN) !== 0;
+      const instanceRetained =
+        (flags & (LEAF_FLAG_RETAIN | LEAF_FLAG_PERSISTENT)) !== 0;
       const localsToWalk = instanceRetained
         ? fbSym.locals
-        : fbSym.locals.filter((v) => v.isRetain);
+        : fbSym.locals.filter((v) => v.isRetain || v.isPersistent === true);
       if (localsToWalk.length > 0 || instanceRetained) {
         if (instanceRetained && fbSym.locals.length === 0) {
           // Archive without exported locals: retain covers inputs and outputs only.
@@ -916,11 +971,19 @@ export function generateDebugTable(
           });
         }
         for (const v of localsToWalk) {
+          let localFlags = flags;
+          if (v.isNonRetain) {
+            localFlags &= ~(LEAF_FLAG_RETAIN | LEAF_FLAG_PERSISTENT);
+          } else if (v.isPersistent) {
+            localFlags |= LEAF_FLAG_PERSISTENT | LEAF_FLAG_RETAIN;
+          } else if (v.isRetain) {
+            localFlags |= LEAF_FLAG_RETAIN;
+          }
           visitTypeRef(
             `${path}.${v.name.toUpperCase()}`,
             `${cppExpr}.${libraryMemberCppName(v, fbName)}`,
             v.declaration.type,
-            v.isRetain ? flags | LEAF_FLAG_RETAIN : flags,
+            localFlags,
           );
         }
       }
@@ -1097,7 +1160,24 @@ export function generateDebugTable(
   // reaches the underlying IEC storage the debugger reads/writes directly —
   // no configuration-instance prefix (see codegen.ts emitFileScopeGlobals,
   // iec_global.hpp).
+  const projectNs = getProjectNamespace(projectModel);
   const seenGlobals = new Set<string>();
+  for (const block of ast.globalVarBlocks) {
+    if (block.blockType !== "VAR_GLOBAL") continue;
+    for (const decl of block.declarations) {
+      for (const varName of decl.names) {
+        const key = varName.toUpperCase();
+        if (seenGlobals.has(key)) continue;
+        seenGlobals.add(key);
+        visitTypeRef(
+          key,
+          `::${projectNs}::${varName}`,
+          decl.type,
+          applyBlockFlags(0, block),
+        );
+      }
+    }
+  }
   for (const config of ast.configurations) {
     for (const block of config.varBlocks) {
       if (block.blockType !== "VAR_GLOBAL") continue;
@@ -1110,7 +1190,7 @@ export function generateDebugTable(
           seenGlobals.add(key);
           visitTypeRef(
             key,
-            `${varName}.value`,
+            `::${projectNs}::${varName}.value`,
             decl.type,
             applyBlockFlags(0, block),
           );
@@ -1164,13 +1244,34 @@ export function generateDebugTable(
 
   const configName = projectModel.configurations[0]?.name ?? "CONFIG0";
   const retainLayoutHash = retainLayoutHashOf(retainVars);
+  const onlineChangeCpp = generateOnlineChangeSection(
+    ast,
+    projectModel,
+    symbolTables,
+    configGlobal,
+    configName,
+    {
+      IEC_NAME_TO_TAG,
+      IEC_NAME_TO_SIZE,
+      DISPATCH_STRING_CAPACITY,
+      LEAF_FLAG_READONLY,
+      LEAF_FLAG_RETAIN,
+      LEAF_FLAG_PERSISTENT,
+      ...(opts.globalConstants !== undefined
+        ? { globalConstants: opts.globalConstants }
+        : {}),
+      applyBlockFlags,
+      escapeCString,
+    },
+  );
   const debugTableCpp = renderCpp(
     arrays,
     configGlobal,
-    getProjectNamespace(projectModel),
+    projectNs,
     configName,
     retainVars,
     retainLayoutHash,
+    persistentVars,
   );
   const debugMap: DebugMapV2 = {
     version: 2,
@@ -1197,14 +1298,35 @@ export function generateDebugTable(
             retainVars.reduce((total, v) => total + v.size, 0),
         }
       : {}),
+    ...(persistentVars.length > 0
+      ? {
+          persistentVars: persistentVars.map(
+            ({ arrayIdx, elemIdx, path, type, size }) => ({
+              arrayIdx,
+              elemIdx,
+              path,
+              type,
+              size,
+            }),
+          ),
+        }
+      : {}),
   };
 
-  return { debugTableCpp, debugMap, skipped, incomplete };
+  return { debugTableCpp, onlineChangeCpp, debugMap, skipped, incomplete };
 }
 
 // ---------------------------------------------------------------------------
 // C++ rendering
 // ---------------------------------------------------------------------------
+
+function escapeCString(s: string): string {
+  return s
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r");
+}
 
 function renderCpp(
   arrays: Entry[][],
@@ -1213,6 +1335,7 @@ function renderCpp(
   configName: string,
   retainVars: Array<{ arrayIdx: number; elemIdx: number; path: string }>,
   retainLayoutHash: string,
+  persistentVars: Array<{ arrayIdx: number; elemIdx: number; path: string }>,
 ): string {
   const lines: string[] = [];
   lines.push("// SPDX-License-Identifier: GPL-3.0-only");
@@ -1329,6 +1452,25 @@ function renderCpp(
   );
   lines.push("// invalidates them.");
   lines.push(`const uint32_t retain_layout_hash = 0x${retainLayoutHash};`);
+  lines.push("");
+  lines.push("// Persistent leaves, matched by canonical path + TypeTag.");
+  lines.push(
+    `const PersistentVar persistent_vars[${persistentVars.length || 1}] STRUCPP_DEBUG_FLASH = {`,
+  );
+  if (persistentVars.length === 0) {
+    lines.push(
+      "    { 0, 0, nullptr },  // placeholder — nothing is persistent",
+    );
+  } else {
+    for (const v of persistentVars) {
+      lines.push(
+        `    { ${v.arrayIdx}, ${v.elemIdx}, "${escapeCString(v.path)}" },`,
+      );
+    }
+  }
+  lines.push("};");
+  lines.push("");
+  lines.push(`const uint16_t persistent_var_count = ${persistentVars.length};`);
   lines.push("");
   lines.push("} } // namespace strucpp::debug");
   return lines.join("\n") + "\n";

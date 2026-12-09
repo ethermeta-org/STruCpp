@@ -266,13 +266,14 @@ export interface VarBlock extends ASTNode {
   /**
    * True for `RETAIN` and for `PERSISTENT`.
    *
-   * PERSISTENT is folded in rather than tracked separately: CODESYS
-   * distinguishes them (PERSISTENT also survives a program download) and this
-   * toolchain does not implement that yet, so the honest mapping is the weaker
-   * guarantee both share. Splitting them would mean claiming a guarantee
-   * nothing delivers.
+   * `isPersistent` tracks `PERSISTENT` separately so PERSISTENT storage can
+   * emit its own descriptor table and survive cold reset / download.
    */
   isRetain: boolean;
+  /**
+   * True when the block declared `PERSISTENT` (alone or combined with `RETAIN`).
+   */
+  isPersistent?: boolean;
   /**
    * True when the block spelled `NON_RETAIN` explicitly.
    *

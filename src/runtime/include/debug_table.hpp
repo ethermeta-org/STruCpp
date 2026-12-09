@@ -119,6 +119,10 @@ constexpr uint8_t LEAF_FLAG_READONLY = 1 << 0;
 // which leaves are retained without cross-referencing a second array.
 constexpr uint8_t LEAF_FLAG_RETAIN = 1 << 1;
 
+// PERSISTENT marks a leaf stored in the dedicated persistent partition
+// (matched by path + type across downloads and preserved across cold resets).
+constexpr uint8_t LEAF_FLAG_PERSISTENT = 1 << 2;
+
 // ---------------------------------------------------------------------------
 // Debug entry: one per leaf variable.  Layout is ABI; see notes in
 // debug_dispatch.hpp's runtime dispatch for the per-platform size:
@@ -188,5 +192,16 @@ extern const uint16_t  retain_var_count;
 // Identity of the retain LAYOUT (ordered path|typeTag), not of the program: a
 // body edit keeps retained values, a declaration change invalidates them.
 extern const uint32_t  retain_layout_hash;
+
+// Persistent leaves, addressed by (arr, elem) and full canonical path so the
+// runtime can match them by (path, type) across cold resets and downloads.
+struct PersistentVar {
+    uint8_t     arr;
+    uint16_t    elem;
+    const char* path;
+};
+
+extern const PersistentVar persistent_vars[] STRUCPP_DEBUG_FLASH;
+extern const uint16_t      persistent_var_count;
 
 } } // namespace strucpp::debug

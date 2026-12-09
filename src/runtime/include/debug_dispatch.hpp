@@ -550,6 +550,7 @@ inline uint16_t handle_retain_size(uint8_t arr, uint16_t elem) noexcept {
     if (!e.ptr || e.tag >= TAG__COUNT) return 0;
     if (e.tag == TAG_STRING) return RETAIN_STRING_WIDTH;
     if (e.tag == TAG_WSTRING) return RETAIN_WSTRING_WIDTH;
+    if (e.tag == TAG_STRING_REF || e.tag == TAG_WSTRING_REF) return 0;
     return type_ops[e.tag].size;
 }
 
@@ -565,6 +566,7 @@ inline uint16_t handle_retain_read(uint8_t arr, uint16_t elem, uint8_t* dest) no
         read_retain_wstring(e.ptr, dest);
         return RETAIN_WSTRING_WIDTH;
     }
+    if (e.tag == TAG_STRING_REF || e.tag == TAG_WSTRING_REF) return 0;
     const uint8_t n = type_ops[e.tag].size;
     if (n == 0) return 0;
     read_underlying_by_tag(e.tag, e.ptr, dest);

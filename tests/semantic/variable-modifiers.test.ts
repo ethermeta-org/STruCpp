@@ -391,6 +391,7 @@ END_CONFIGURATION`;
         END_PROGRAM
       `).ast?.programs[0].varBlocks[0];
       expect(block?.isRetain).toBe(true);
+      expect(block?.isPersistent).toBe(true);
     });
 
     it('accepts the RETAIN PERSISTENT combination CODESYS writes', () => {
@@ -403,6 +404,22 @@ END_CONFIGURATION`;
       `);
       expect(result.errors).toHaveLength(0);
       expect(result.ast?.programs[0].varBlocks[0].isRetain).toBe(true);
+      expect(result.ast?.programs[0].varBlocks[0].isPersistent).toBe(true);
+    });
+
+    it('accepts VAR_GLOBAL PERSISTENT RETAIN and records isPersistent separately', () => {
+      const result = parse(`
+        VAR_GLOBAL PERSISTENT RETAIN
+          g_hours : DINT := 7;
+        END_VAR
+        PROGRAM Main
+          VAR x : DINT; END_VAR
+          x := g_hours;
+        END_PROGRAM
+      `);
+      expect(result.errors).toHaveLength(0);
+      expect(result.ast?.globalVarBlocks[0].isRetain).toBe(true);
+      expect(result.ast?.globalVarBlocks[0].isPersistent).toBe(true);
     });
 
     it.each(['VAR_INPUT', 'VAR_OUTPUT'])(

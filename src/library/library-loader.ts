@@ -385,6 +385,8 @@ function makeVarSymbol(
     // block, whatever the instance's own qualifier — so the manifest's flag
     // travels onto the symbol rather than being re-derived at the use site.
     isRetain: v.retain === true,
+    ...(v.persistent === true ? { isPersistent: true } : {}),
+    ...(v.nonRetain === true ? { isNonRetain: true } : {}),
     // Only present when the library's codegen mangled the member; the walk
     // prefers it over re-deriving the rule against the wrong unit.
     ...(v.cppName !== undefined ? { cppName: v.cppName } : {}),

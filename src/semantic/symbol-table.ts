@@ -82,6 +82,8 @@ export interface VariableSymbol extends BaseSymbol {
   isExternal: boolean;
   isGlobal: boolean;
   isRetain: boolean;
+  isPersistent?: boolean;
+  isNonRetain?: boolean;
   address?: string | undefined;
   /** Default value as an ST expression string, for library function/FB
    *  parameters reconstructed from a manifest (whose `declaration` carries no

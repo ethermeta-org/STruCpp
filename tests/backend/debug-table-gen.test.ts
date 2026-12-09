@@ -448,8 +448,8 @@ END_CONFIGURATION
       // `.value`.
       const result = compile(globalsSource);
       const cpp = result.debugTableCpp!;
-      expect(cpp).toContain("&GXRUN.value");
-      expect(cpp).toContain("&GICOUNT.value");
+      expect(cpp).toContain("&::strucpp::GXRUN.value");
+      expect(cpp).toContain("&::strucpp::GICOUNT.value");
       // Must NOT reach through the configuration instance any more.
       expect(cpp).not.toContain("&g_config.GXRUN.value");
     });
@@ -1320,5 +1320,89 @@ PROGRAM P VAR d : D; END_VAR END_PROGRAM${CONFIG}`,
       "I.D.LEVEL",
       "I.D.Y",
     ]);
+  });
+});
+
+describe("persistent_vars table and LEAF_FLAG_PERSISTENT", () => {
+  const CFG_P = `
+CONFIGURATION Config0
+  RESOURCE Res0 ON PLC
+    TASK task0(INTERVAL := T#20ms, PRIORITY := 0);
+    PROGRAM instance0 WITH task0 : Main;
+  END_RESOURCE
+END_CONFIGURATION`;
+
+  it("emits PERSISTENT and VAR_GLOBAL PERSISTENT RETAIN into persistent_vars[] without changing retain_layout_hash", () => {
+    const baseSrc = `
+PROGRAM Main
+  VAR RETAIN ret_v : DINT := 1; END_VAR
+  VAR plain_v : DINT := 2; END_VAR
+  plain_v := ret_v;
+END_PROGRAM${CFG_P}`;
+    const withPerSrc = `
+VAR_GLOBAL PERSISTENT RETAIN
+  g_per : DINT := 40;
+END_VAR
+PROGRAM Main
+  VAR RETAIN ret_v : DINT := 1; END_VAR
+  VAR PERSISTENT per_a : DINT := 30; END_VAR
+  VAR RETAIN PERSISTENT per_b : REAL := 1.5; END_VAR
+  VAR plain_v : DINT := 2; END_VAR
+  plain_v := ret_v + per_a;
+END_PROGRAM${CFG_P}`;
+
+    const baseRes = compile(baseSrc, { headerFileName: "generated.hpp" });
+    const perRes = compile(withPerSrc, { headerFileName: "generated.hpp" });
+    expect(baseRes.errors).toEqual([]);
+    expect(perRes.errors).toEqual([]);
+
+    expect(perRes.debugMap!.retainLayoutHash).toBe(
+      baseRes.debugMap!.retainLayoutHash,
+    );
+    expect(perRes.debugMap!.retainVars?.map((v) => v.path)).toEqual([
+      "INSTANCE0.RET_V",
+    ]);
+    expect(perRes.debugMap!.persistentVars?.map((v) => v.path)).toEqual([
+      "G_PER",
+      "INSTANCE0.PER_A",
+      "INSTANCE0.PER_B",
+    ]);
+    expect(perRes.debugMap!.persistentVars?.map((v) => v.type)).toEqual([
+      "DINT",
+      "DINT",
+      "REAL",
+    ]);
+
+    const cpp = perRes.debugTableCpp!;
+    expect(cpp).toContain("const uint16_t retain_var_count = 1;");
+    expect(cpp).toContain("const uint16_t persistent_var_count = 3;");
+    expect(cpp).toContain("LEAF_FLAG_PERSISTENT");
+    expect(cpp).toContain('"G_PER"');
+    expect(cpp).toContain("&::strucpp::G_PER");
+    expect(cpp).toContain("INSTANCE0.PER_A");
+    expect(cpp).toContain("INSTANCE0.PER_B");
+  });
+
+  it("supports FB PERSISTENT inheritance and NON_RETAIN opt-out", () => {
+    const r = compile(
+      `FUNCTION_BLOCK Inner
+  VAR NON_RETAIN scratch : DINT; END_VAR
+  VAR kept : DINT; END_VAR
+  scratch := 1; kept := 2;
+END_FUNCTION_BLOCK
+PROGRAM Main
+  VAR PERSISTENT p_fb : Inner; END_VAR
+  p_fb();
+END_PROGRAM${CFG_P}`,
+      { headerFileName: "generated.hpp" },
+    );
+    expect(r.errors).toEqual([]);
+    const pPaths = (r.debugMap!.persistentVars ?? []).map((v) => v.path);
+    expect(pPaths).toEqual(["INSTANCE0.P_FB.KEPT"]);
+    const leafScratch = r.debugMap!.leaves.find(
+      (l) => l.path === "INSTANCE0.P_FB.SCRATCH",
+    );
+    expect(leafScratch?.persistent).toBeUndefined();
+    expect(leafScratch?.retain).toBeUndefined();
   });
 });

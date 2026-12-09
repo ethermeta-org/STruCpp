@@ -1121,6 +1121,11 @@ async function main(): Promise<void> {
       writeFileSync(debugPath, result.debugTableCpp, "utf-8");
       console.log(`Debug table written to ${debugPath}`);
     }
+    if (result.onlineChangeCpp) {
+      const ocPath = join(dirname(outputPath), "generated_online_change.cpp");
+      writeFileSync(ocPath, result.onlineChangeCpp, "utf-8");
+      console.log(`Online change table written to ${ocPath}`);
+    }
   } catch {
     console.error(`Error: Cannot write output file: ${outputPath}`);
     process.exit(1);
