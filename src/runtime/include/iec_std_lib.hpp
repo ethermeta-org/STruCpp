@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 
 // Undefine AVR `<time.h>` macros that collide with common IEC
@@ -205,7 +206,8 @@ inline T iec_abs_impl(T value, V v, std::true_type /*floating*/, std::false_type
 template<typename T, typename V>
 inline T iec_abs_impl(T value, V v, std::false_type, std::true_type /*signed*/) noexcept {
     (void)value;
-    return T(v < 0 ? -v : v);
+    using UV = typename std::make_unsigned<V>::type;
+    return T(v < 0 ? static_cast<V>(-static_cast<UV>(v)) : v);
 }
 template<typename T, typename V>
 inline T iec_abs_impl(T value, V, std::false_type, std::false_type /*unsigned*/) noexcept {
@@ -633,8 +635,55 @@ inline IEC_BOOL NE(A a, B b, C c, Rest... rest) noexcept {
 }
 
 // =============================================================================
-// Bit Shift Functions (ANY_BIT -> ANY_BIT)
+// Bit Shift Functions (ANY_BIT -> ANY_BIT, or CODESYS ANY_INT)
 // =============================================================================
+
+namespace detail {
+
+template<typename T, typename N>
+inline T iec_shl_impl(T in, N n) noexcept {
+    using Raw = iec_underlying_type_t<T>;
+    using ShiftT = typename std::decay<decltype(iec_unwrap(n))>::type;
+    const auto shift = iec_unwrap(n);
+    constexpr int kBits = static_cast<int>(iec_bit_size<T>::value);
+    if (shift <= static_cast<ShiftT>(0)) {
+        return (shift == static_cast<ShiftT>(0)) ? in : T(0);
+    }
+    if (shift >= static_cast<ShiftT>(kBits)) {
+        return T(0);
+    }
+    const int s = static_cast<int>(shift);
+    using SafeRaw = typename std::conditional<std::is_same<Raw, bool>::value, uint8_t, Raw>::type;
+    using UnsignedT = typename std::make_unsigned<SafeRaw>::type;
+    return T(static_cast<Raw>(static_cast<UnsignedT>(iec_unwrap(in)) << s));
+}
+
+template<typename T, typename N>
+inline T iec_shr_impl(T in, N n) noexcept {
+    using Raw = iec_underlying_type_t<T>;
+    using ShiftT = typename std::decay<decltype(iec_unwrap(n))>::type;
+    const auto shift = iec_unwrap(n);
+    constexpr int kBits = static_cast<int>(iec_bit_size<T>::value);
+    if (shift <= static_cast<ShiftT>(0)) {
+        return (shift == static_cast<ShiftT>(0)) ? in : T(0);
+    }
+    const Raw raw = iec_unwrap(in);
+    if (shift >= static_cast<ShiftT>(kBits)) {
+        return (std::is_signed<Raw>::value && raw < static_cast<Raw>(0))
+            ? T(static_cast<Raw>(-1))
+            : T(0);
+    }
+    const int s = static_cast<int>(shift);
+    using SafeRaw = typename std::conditional<std::is_same<Raw, bool>::value, uint8_t, Raw>::type;
+    using UnsignedT = typename std::make_unsigned<SafeRaw>::type;
+    if (!std::is_signed<Raw>::value || raw >= static_cast<Raw>(0)) {
+        return T(static_cast<Raw>(static_cast<UnsignedT>(raw) >> s));
+    }
+    return T(static_cast<Raw>(~static_cast<UnsignedT>(
+        static_cast<UnsignedT>(~static_cast<UnsignedT>(raw)) >> s)));
+}
+
+}  // namespace detail
 
 /**
  * SHL - Shift left
@@ -642,9 +691,7 @@ inline IEC_BOOL NE(A a, B b, C c, Rest... rest) noexcept {
  */
 template<typename T, enable_if_any_bit<T> = 0>
 inline T SHL(T in, IEC_INT n) noexcept {
-    auto shift = iec_unwrap(n);
-    if (shift <= 0) return shift == 0 ? in : T(0);
-    return T(iec_unwrap(in) << shift);
+    return detail::iec_shl_impl(in, n);
 }
 
 // Mixed-type shift count overloads (OSCAT uses various integer types for shift amount)
@@ -652,9 +699,7 @@ template<typename T, typename N,
     enable_if_any_bit<T> = 0,
     std::enable_if_t<!std::is_same<std::decay_t<N>, IEC_INT>::value, int> = 0>
 inline T SHL(T in, N n) noexcept {
-    auto shift = static_cast<int>(iec_unwrap(n));
-    if (shift <= 0) return shift == 0 ? in : T(0);
-    return T(iec_unwrap(in) << shift);
+    return detail::iec_shl_impl(in, n);
 }
 
 /**
@@ -663,9 +708,7 @@ inline T SHL(T in, N n) noexcept {
  */
 template<typename T, enable_if_any_bit<T> = 0>
 inline T SHR(T in, IEC_INT n) noexcept {
-    auto shift = iec_unwrap(n);
-    if (shift <= 0) return shift == 0 ? in : T(0);
-    return T(iec_unwrap(in) >> shift);
+    return detail::iec_shr_impl(in, n);
 }
 
 // Mixed-type shift count overloads
@@ -673,9 +716,7 @@ template<typename T, typename N,
     enable_if_any_bit<T> = 0,
     std::enable_if_t<!std::is_same<std::decay_t<N>, IEC_INT>::value, int> = 0>
 inline T SHR(T in, N n) noexcept {
-    auto shift = static_cast<int>(iec_unwrap(n));
-    if (shift <= 0) return shift == 0 ? in : T(0);
-    return T(iec_unwrap(in) >> shift);
+    return detail::iec_shr_impl(in, n);
 }
 
 // SHL/SHR for signed integer types (CODESYS extension, used by OSCAT)
@@ -683,19 +724,13 @@ inline T SHR(T in, N n) noexcept {
 template<typename T, typename N,
     std::enable_if_t<is_any_int_v<T> && !is_any_bit_v<T>, int> = 0>
 inline T SHL(T in, N n) noexcept {
-    auto shift = static_cast<int>(iec_unwrap(n));
-    if (shift <= 0) return shift == 0 ? in : T(0);
-    using UT = std::make_unsigned_t<iec_underlying_type_t<T>>;
-    return T(static_cast<iec_underlying_type_t<T>>(
-        static_cast<UT>(iec_unwrap(in)) << shift));
+    return detail::iec_shl_impl(in, n);
 }
 
 template<typename T, typename N,
     std::enable_if_t<is_any_int_v<T> && !is_any_bit_v<T>, int> = 0>
 inline T SHR(T in, N n) noexcept {
-    auto shift = static_cast<int>(iec_unwrap(n));
-    if (shift <= 0) return shift == 0 ? in : T(0);
-    return T(iec_unwrap(in) >> shift);
+    return detail::iec_shr_impl(in, n);
 }
 
 /**
@@ -760,9 +795,45 @@ inline T ROR(T in, N n) noexcept {
  * Helper: round-then-cast for REAL→integer conversions per IEC 61131-3
  */
 namespace detail {
+template<typename ToVal>
+inline ToVal iec_clamp_rounded(double r, std::true_type /*is_64bit*/, std::true_type /*is_signed*/) noexcept {
+    if (r >= 9223372036854775808.0) return std::numeric_limits<ToVal>::max();
+    if (r <= -9223372036854775808.0) return std::numeric_limits<ToVal>::min();
+    return static_cast<ToVal>(r);
+}
+template<typename ToVal>
+inline ToVal iec_clamp_rounded(double r, std::true_type /*is_64bit*/, std::false_type /*is_unsigned*/) noexcept {
+    if (r <= 0.0) return static_cast<ToVal>(0);
+    if (r >= 18446744073709551616.0) return std::numeric_limits<ToVal>::max();
+    return static_cast<ToVal>(r);
+}
+template<typename ToVal, typename SignedTag>
+inline ToVal iec_clamp_rounded(double r, std::false_type /*<=32bit*/, SignedTag) noexcept {
+    const double lo = static_cast<double>(std::numeric_limits<ToVal>::min());
+    const double hi = static_cast<double>(std::numeric_limits<ToVal>::max());
+    if (r <= lo) return std::numeric_limits<ToVal>::min();
+    if (r >= hi) return std::numeric_limits<ToVal>::max();
+    return static_cast<ToVal>(r);
+}
+template<typename ToVal, typename FromVal>
+inline ToVal iec_convert_float_to_int(FromVal value, std::true_type /*to_bool*/) noexcept {
+    return (!std::isnan(value) && value != static_cast<FromVal>(0)) ? true : false;
+}
+template<typename ToVal, typename FromVal>
+inline ToVal iec_convert_float_to_int(FromVal value, std::false_type /*to_int*/) noexcept {
+    const double r = std::round(static_cast<double>(value));
+    if (!std::isfinite(r)) {
+        return static_cast<ToVal>(0);
+    }
+    return iec_clamp_rounded<ToVal>(
+        r,
+        std::integral_constant<bool, sizeof(ToVal) == sizeof(int64_t)>{},
+        std::integral_constant<bool, std::is_signed<ToVal>::value>{});
+}
 template<typename ToVal, typename FromVal>
 inline ToVal iec_convert_value_impl(FromVal value, std::true_type /*round*/) noexcept {
-    return static_cast<ToVal>(std::round(static_cast<double>(value)));
+    return iec_convert_float_to_int<ToVal>(
+        value, std::integral_constant<bool, std::is_same<ToVal, bool>::value>{});
 }
 template<typename ToVal, typename FromVal>
 inline ToVal iec_convert_value_impl(FromVal value, std::false_type) noexcept {
@@ -1209,9 +1280,25 @@ inline double TIME_TO_S(IEC_TIME t) noexcept {
  * NEG - Negation (unary minus)
  * Input: ANY_NUM, Output: ANY_NUM (same type)
  */
+namespace detail {
+template<typename T, typename V>
+inline T iec_neg_impl(V v, std::true_type /*signed_int*/) noexcept {
+    using UV = typename std::make_unsigned<V>::type;
+    return T(static_cast<V>(-static_cast<UV>(v)));
+}
+template<typename T, typename V>
+inline T iec_neg_impl(V v, std::false_type) noexcept {
+    return T(-v);
+}
+}  // namespace detail
+
 template<typename T, enable_if_any_num<T> = 0>
 inline T NEG(T value) noexcept {
-    return T(-iec_unwrap(value));
+    auto v = iec_unwrap(value);
+    using V = decltype(v);
+    return detail::iec_neg_impl<T>(
+        v,
+        std::integral_constant<bool, !std::is_floating_point<V>::value && std::is_signed<V>::value>{});
 }
 
 /**
@@ -1260,8 +1347,8 @@ inline T SUB(T a, T b) noexcept {
  * Divides first value by second
  */
 template<typename T, enable_if_any_num<T> = 0>
-inline T DIV(T a, T b) noexcept {
-    return T(iec_unwrap(a) / iec_unwrap(b));
+inline T DIV(T a, T b) {
+    return T(iec_div(a, b));
 }
 
 /**
@@ -1275,13 +1362,13 @@ inline T iec_mod_impl(T a, T b, std::true_type /*floating*/) noexcept {
     return T(std::fmod(static_cast<iec_real_math_t<T>>(iec_unwrap(a)), static_cast<iec_real_math_t<T>>(iec_unwrap(b))));
 }
 template<typename T>
-inline T iec_mod_impl(T a, T b, std::false_type) noexcept {
-    return T(iec_unwrap(a) % iec_unwrap(b));
+inline T iec_mod_impl(T a, T b, std::false_type) {
+    return T(iec_mod(a, b));
 }
 }  // namespace detail
 
 template<typename T, enable_if_any_num<T> = 0>
-inline T MOD(T a, T b) noexcept {
+inline T MOD(T a, T b) {
     return detail::iec_mod_impl(
         a, b,
         std::integral_constant<bool,

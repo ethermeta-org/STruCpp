@@ -46,8 +46,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
 #include "iec_fault.hpp"
 #if STRUCPP_HAS_EXCEPTIONS
+#include <exception>
 #include <stdexcept>
 #include <string>
 #endif
@@ -65,15 +68,37 @@ namespace strucpp {
  * The runtime catches this and stops execution of the affected POU.
  */
 class NullReferenceException : public std::runtime_error {
+    static constexpr size_t kNullRefMsgCap = 128;
+    char msg_[kNullRefMsgCap];
+
+    static void format_msg(char* buf, size_t cap, const char* context) noexcept {
+        if (context && context[0] != '\0') {
+            std::snprintf(buf, cap, "Null reference dereference in %s", context);
+        } else {
+            std::snprintf(buf, cap, "Null reference dereference");
+        }
+        buf[cap - 1] = '\0';
+    }
+
 public:
     NullReferenceException()
-        : std::runtime_error("Null reference dereference") {}
+        : std::runtime_error("Null reference dereference") {
+        std::snprintf(msg_, sizeof(msg_), "Null reference dereference");
+    }
 
     explicit NullReferenceException(const char* context)
-        : std::runtime_error(std::string("Null reference dereference in ") + context) {}
+        : std::runtime_error("Null reference dereference") {
+        format_msg(msg_, sizeof(msg_), context);
+    }
 
     explicit NullReferenceException(const std::string& context)
-        : std::runtime_error("Null reference dereference in " + context) {}
+        : std::runtime_error("Null reference dereference") {
+        format_msg(msg_, sizeof(msg_), context.c_str());
+    }
+
+    const char* what() const noexcept override {
+        return msg_;
+    }
 };
 #endif
 
@@ -345,6 +370,16 @@ public:
 private:
     pointer_type ptr_;
 
+    void check_bound() const {
+        if (STRUCPP_UNLIKELY(ptr_ == nullptr)) {
+#if STRUCPP_HAS_EXCEPTIONS
+            throw NullReferenceException("IEC_REFERENCE_TO");
+#else
+            iec_runtime_fault(IecFault::NullReference, "IEC_REFERENCE_TO");
+#endif
+        }
+    }
+
 public:
     /**
      * Default constructor - unbound (ptr_ == nullptr).
@@ -355,9 +390,7 @@ public:
      * REF= operator inside the POU body). The generated code default-
      * constructs such members, so a usable default ctor is required.
      *
-     * As with CODESYS, reading or writing an unbound REFERENCE TO is
-     * undefined behaviour — generated code is expected to bind it (REF=)
-     * before first access. (Use REF_TO if you need explicit NULL checks.)
+     * Unbound access raises NullReferenceException (or iec_runtime_fault).
      */
     IEC_REFERENCE_TO() noexcept : ptr_(nullptr) {}
 
@@ -373,6 +406,11 @@ public:
     IEC_REFERENCE_TO& operator=(IEC_REFERENCE_TO&&) = default;
 
     /**
+     * Check whether the reference is currently bound.
+     */
+    bool is_valid() const noexcept { return ptr_ != nullptr; }
+
+    /**
      * Bind to a new variable (REF= operator)
      */
     void bind(IECVar<T>& var) noexcept { ptr_ = &var; }
@@ -380,19 +418,19 @@ public:
     /**
      * Implicit value access (get) - reads from target
      */
-    T get() const noexcept { return ptr_->get(); }
+    T get() const { check_bound(); return ptr_->get(); }
 
     /**
      * Implicit value assignment (set) - writes to target
      * Respects target's forcing state
      */
-    void set(const T& value) noexcept { ptr_->set(value); }
+    void set(const T& value) { check_bound(); ptr_->set(value); }
 
     /**
      * Get underlying IECVar reference
      */
-    IECVar<T>& target() noexcept { return *ptr_; }
-    const IECVar<T>& target() const noexcept { return *ptr_; }
+    IECVar<T>& target() { check_bound(); return *ptr_; }
+    const IECVar<T>& target() const { check_bound(); return *ptr_; }
 
     /**
      * Raw pointer access for online-change inspection and relocation (safe if unbound).
@@ -407,7 +445,7 @@ public:
     /**
      * Assignment operator writes through to target
      */
-    IEC_REFERENCE_TO& operator=(const T& value) noexcept {
+    IEC_REFERENCE_TO& operator=(const T& value) {
         set(value);
         return *this;
     }
@@ -415,28 +453,36 @@ public:
     /**
      * Implicit conversion to value type for reading
      */
-    operator T() const noexcept { return get(); }
+    operator T() const { return get(); }
 
     // Arithmetic compound assignment operators (write through to target)
-    IEC_REFERENCE_TO& operator+=(const T& v) noexcept {
+    IEC_REFERENCE_TO& operator+=(const T& v) {
         set(get() + v);
         return *this;
     }
 
-    IEC_REFERENCE_TO& operator-=(const T& v) noexcept {
+    IEC_REFERENCE_TO& operator-=(const T& v) {
         set(get() - v);
         return *this;
     }
 
-    IEC_REFERENCE_TO& operator*=(const T& v) noexcept {
+    IEC_REFERENCE_TO& operator*=(const T& v) {
         set(get() * v);
         return *this;
     }
 
-    IEC_REFERENCE_TO& operator/=(const T& v) noexcept {
-        set(get() / v);
+    IEC_REFERENCE_TO& operator/=(const T& v) {
+        set(static_cast<T>(iec_div(get(), v)));
         return *this;
     }
+};
+
+template<typename T>
+struct iec_arith_traits<IEC_REFERENCE_TO<T>,
+    std::enable_if_t<std::is_arithmetic<T>::value>> {
+    static constexpr bool is_wrapped = true;
+    using value_type = T;
+    static T get(const IEC_REFERENCE_TO<T>& v) { return v.get(); }
 };
 
 // =============================================================================

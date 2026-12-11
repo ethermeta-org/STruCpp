@@ -331,9 +331,9 @@ TEST(IECSubrangeTest, SubrangeVar_Forcing) {
     pct = 25;
     EXPECT_EQ(static_cast<int16_t>(pct.get()), 75);
     
-    // Unforce
+    // Unforce restores underlying value
     pct.unforce();
-    EXPECT_EQ(static_cast<int16_t>(pct.get()), 25);
+    EXPECT_EQ(static_cast<int16_t>(pct.get()), 50);
 }
 
 TEST(IECSubrangeTest, SubrangeValue_IncrementDecrement) {

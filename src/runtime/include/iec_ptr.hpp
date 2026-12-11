@@ -125,62 +125,71 @@ public:
     T* get() const noexcept { return static_cast<T*>(ptr_); }
     void* get_void() const noexcept { return ptr_; }
 
+    void* offset_ptr(std::ptrdiff_t n, bool subtract) const noexcept {
+        if (n == 0) {
+            return ptr_;
+        }
+        const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ptr_);
+        const std::uintptr_t delta = static_cast<std::uintptr_t>(n) * sizeof(T);
+        return reinterpret_cast<void*>(subtract ? (base - delta) : (base + delta));
+    }
+
     // Pointer arithmetic (in units of sizeof(T))
-    // Use templates to directly match any arithmetic type, avoiding
+    // Use templates to directly match any integral type, avoiding
     // ambiguity with the integral conversion operator.
-    template<typename N, std::enable_if_t<std::is_arithmetic<N>::value, int> = 0>
+    template<typename N, std::enable_if_t<std::is_integral<N>::value, int> = 0>
     IEC_Ptr operator+(N n) const noexcept {
-        return IEC_Ptr(static_cast<T*>(ptr_) + static_cast<std::ptrdiff_t>(n));
+        return IEC_Ptr(reinterpret_cast<std::uintptr_t>(offset_ptr(static_cast<std::ptrdiff_t>(n), false)));
     }
 
-    template<typename N, std::enable_if_t<std::is_arithmetic<N>::value, int> = 0>
+    template<typename N, std::enable_if_t<std::is_integral<N>::value, int> = 0>
     IEC_Ptr operator-(N n) const noexcept {
-        return IEC_Ptr(static_cast<T*>(ptr_) - static_cast<std::ptrdiff_t>(n));
+        return IEC_Ptr(reinterpret_cast<std::uintptr_t>(offset_ptr(static_cast<std::ptrdiff_t>(n), true)));
     }
 
-    // Arithmetic with IECVar-wrapped types (unwrap the value)
-    template<typename U>
+    // Arithmetic with IECVar-wrapped integral types (unwrap the value)
+    template<typename U, std::enable_if_t<std::is_integral<U>::value, int> = 0>
     IEC_Ptr operator+(const IECVar<U>& n) const noexcept {
-        return IEC_Ptr(static_cast<T*>(ptr_) + static_cast<std::ptrdiff_t>(n.get()));
+        return IEC_Ptr(reinterpret_cast<std::uintptr_t>(offset_ptr(static_cast<std::ptrdiff_t>(n.get()), false)));
     }
 
-    template<typename U>
+    template<typename U, std::enable_if_t<std::is_integral<U>::value, int> = 0>
     IEC_Ptr operator-(const IECVar<U>& n) const noexcept {
-        return IEC_Ptr(static_cast<T*>(ptr_) - static_cast<std::ptrdiff_t>(n.get()));
+        return IEC_Ptr(reinterpret_cast<std::uintptr_t>(offset_ptr(static_cast<std::ptrdiff_t>(n.get()), true)));
     }
 
-    template<typename N, std::enable_if_t<std::is_arithmetic<N>::value, int> = 0>
+    template<typename N, std::enable_if_t<std::is_integral<N>::value, int> = 0>
     IEC_Ptr& operator+=(N n) noexcept {
-        ptr_ = static_cast<T*>(ptr_) + static_cast<std::ptrdiff_t>(n);
+        ptr_ = offset_ptr(static_cast<std::ptrdiff_t>(n), false);
         return *this;
     }
 
-    template<typename N, std::enable_if_t<std::is_arithmetic<N>::value, int> = 0>
+    template<typename N, std::enable_if_t<std::is_integral<N>::value, int> = 0>
     IEC_Ptr& operator-=(N n) noexcept {
-        ptr_ = static_cast<T*>(ptr_) - static_cast<std::ptrdiff_t>(n);
+        ptr_ = offset_ptr(static_cast<std::ptrdiff_t>(n), true);
         return *this;
     }
 
     // Pre/post increment/decrement
     IEC_Ptr& operator++() noexcept {
-        ptr_ = static_cast<T*>(ptr_) + 1;
+        ptr_ = offset_ptr(1, false);
         return *this;
     }
 
     IEC_Ptr operator++(int) noexcept {
         IEC_Ptr tmp = *this;
-        ptr_ = static_cast<T*>(ptr_) + 1;
+        ptr_ = offset_ptr(1, false);
         return tmp;
     }
 
     IEC_Ptr& operator--() noexcept {
-        ptr_ = static_cast<T*>(ptr_) - 1;
+        ptr_ = offset_ptr(1, true);
         return *this;
     }
 
     IEC_Ptr operator--(int) noexcept {
         IEC_Ptr tmp = *this;
-        ptr_ = static_cast<T*>(ptr_) - 1;
+        ptr_ = offset_ptr(1, true);
         return tmp;
     }
 

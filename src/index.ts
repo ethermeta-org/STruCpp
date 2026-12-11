@@ -70,6 +70,25 @@ const INCLUDE_PATH_RE = /^[\w./+-]+$/;
  * the pipeline.  Keep the checks narrow: the goal is to close foot-guns
  * without becoming a schema validator.
  */
+function rejectForbiddenExternalTokens(
+  tokens: ReadonlyArray<IToken> | undefined,
+  fileName: string,
+  errors: CompileError[],
+): void {
+  if (!tokens) return;
+  for (const tok of tokens) {
+    if (tok.tokenType?.name === "ExternalPragma") {
+      errors.push({
+        message: "Forbidden construct '{external}' in ST source",
+        line: tok.startLine ?? 0,
+        column: tok.startColumn ?? 0,
+        severity: "error",
+        file: fileName,
+      });
+    }
+  }
+}
+
 function validateCompileOptions(options: CompileOptions): void {
   for (const include of options.pouIncludes ?? []) {
     if (typeof include !== "string" || !INCLUDE_PATH_RE.test(include)) {
@@ -415,6 +434,13 @@ function runPipeline(
 
   // Phase 1: Parse ST source to CST
   const parseResult = parseSource(effectiveSource);
+  if (mergedOptions.forbidExternal) {
+    rejectForbiddenExternalTokens(
+      parseResult.tokens,
+      mergedOptions.fileName ?? "main.st",
+      errors,
+    );
+  }
   if (parseResult.errors.length > 0) {
     for (const err of parseResult.errors) {
       // Chevrotain's IRecognitionException — only the fields we
@@ -527,6 +553,13 @@ function runPipeline(
         }
 
         const addlParseResult = parseSource(effectiveAddlSource);
+        if (mergedOptions.forbidExternal) {
+          rejectForbiddenExternalTokens(
+            addlParseResult.tokens,
+            addlSource.fileName,
+            errors,
+          );
+        }
         if (addlParseResult.errors.length > 0) {
           for (const err of addlParseResult.errors) {
             const errObj = err as {

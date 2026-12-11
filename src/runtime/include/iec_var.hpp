@@ -43,13 +43,92 @@
 #pragma once
 
 #include "iec_types.hpp"
+#include "iec_fault.hpp"
+#include <limits>
+#if STRUCPP_HAS_EXCEPTIONS
+#include <stdexcept>
+#endif
 #include <type_traits>
 #include <utility>
 
+#ifndef STRUCPP_UNLIKELY
+#  if defined(__GNUC__) || defined(__clang__)
+#    define STRUCPP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#    define STRUCPP_COLD_NOINLINE __attribute__((cold, noinline))
+#  else
+#    define STRUCPP_UNLIKELY(x) (x)
+#    define STRUCPP_COLD_NOINLINE
+#  endif
+#endif
+
 namespace strucpp {
 
-// Forward declaration for pointer-to-integer assignment
+// Forward declaration for pointer-to-integer assignment & traits
 template<typename T> class IEC_Ptr;
+template<typename T> class IECVar;
+
+namespace detail {
+
+[[noreturn]] STRUCPP_COLD_NOINLINE inline void iec_throw_div_by_zero() {
+#if STRUCPP_HAS_EXCEPTIONS
+    throw std::domain_error("Division by zero");
+#else
+    iec_runtime_fault(IecFault::DivisionByZero, "division or modulo by zero");
+#endif
+}
+
+[[noreturn]] STRUCPP_COLD_NOINLINE inline void iec_throw_div_overflow() {
+#if STRUCPP_HAS_EXCEPTIONS
+    throw std::overflow_error("Integer division overflow");
+#else
+    iec_runtime_fault(IecFault::NumericOverflow, "signed integer division overflow");
+#endif
+}
+
+template<typename T>
+constexpr inline T iec_checked_div_val(T a, T b, std::true_type /*integral*/, std::true_type /*signed*/) {
+    if (STRUCPP_UNLIKELY(b == static_cast<T>(0))) {
+        iec_throw_div_by_zero();
+    }
+    if (STRUCPP_UNLIKELY(a == std::numeric_limits<T>::min() && b == static_cast<T>(-1))) {
+        iec_throw_div_overflow();
+    }
+    return static_cast<T>(a / b);
+}
+
+template<typename T>
+constexpr inline T iec_checked_div_val(T a, T b, std::true_type /*integral*/, std::false_type /*unsigned*/) {
+    if (STRUCPP_UNLIKELY(b == static_cast<T>(0))) {
+        iec_throw_div_by_zero();
+    }
+    return static_cast<T>(a / b);
+}
+
+template<typename T, typename Unused>
+constexpr inline T iec_checked_div_val(T a, T b, std::false_type /*floating*/, Unused) noexcept {
+    return a / b;
+}
+
+template<typename T>
+constexpr inline T iec_checked_mod_val(T a, T b, std::true_type /*signed*/) {
+    if (STRUCPP_UNLIKELY(b == static_cast<T>(0))) {
+        iec_throw_div_by_zero();
+    }
+    if (STRUCPP_UNLIKELY(a == std::numeric_limits<T>::min() && b == static_cast<T>(-1))) {
+        return static_cast<T>(0);
+    }
+    return static_cast<T>(a % b);
+}
+
+template<typename T>
+constexpr inline T iec_checked_mod_val(T a, T b, std::false_type /*unsigned*/) {
+    if (STRUCPP_UNLIKELY(b == static_cast<T>(0))) {
+        iec_throw_div_by_zero();
+    }
+    return static_cast<T>(a % b);
+}
+
+}  // namespace detail
 
 // =============================================================================
 // IEC Variable Wrapper
@@ -319,15 +398,9 @@ public:
         return *this;
     }
 
-    IECVar& operator/=(T v) noexcept {
-        set(get() / v);
-        return *this;
-    }
+    IECVar& operator/=(T v);
 
-    IECVar& operator%=(T v) noexcept {
-        set(get() % v);
-        return *this;
-    }
+    IECVar& operator%=(T v);
 
     // Prefix increment
     IECVar& operator++() noexcept {
@@ -380,6 +453,160 @@ private:
     T forced_value_;    ///< The forced value (when forced_ is true)
 };
 
+// Traits for unwrapping IEC scalar wrappers (specialized for IECVar here,
+// and for IEC_REFERENCE_TO / IEC_SUBRANGE in their headers).
+template<typename T, typename Enable = void>
+struct iec_arith_traits {
+    static constexpr bool is_wrapped = false;
+};
+
+namespace detail {
+
+template<typename T, bool Nested = iec_arith_traits<typename std::decay<T>::type>::is_wrapped>
+struct iec_var_unwrap_value {
+    using type = T;
+    static constexpr T get(const T& v) noexcept { return v; }
+};
+
+template<typename T>
+struct iec_var_unwrap_value<T, true> {
+    using type = typename iec_arith_traits<typename std::decay<T>::type>::value_type;
+    static type get(const T& v) {
+        return iec_arith_traits<typename std::decay<T>::type>::get(v);
+    }
+};
+
+}  // namespace detail
+
+template<typename T>
+struct iec_arith_traits<IECVar<T>> {
+    static constexpr bool is_wrapped = true;
+    using value_type = typename detail::iec_var_unwrap_value<T>::type;
+    static value_type get(const IECVar<T>& v) {
+        return detail::iec_var_unwrap_value<T>::get(v.get());
+    }
+};
+
+namespace detail {
+
+template<typename T, bool Wrapped = iec_arith_traits<typename std::decay<T>::type>::is_wrapped>
+struct iec_unwrapped_type {
+    using type = typename std::decay<T>::type;
+};
+
+template<typename T>
+struct iec_unwrapped_type<T, true> {
+    using type = typename iec_arith_traits<typename std::decay<T>::type>::value_type;
+};
+
+template<typename T>
+constexpr inline const T& iec_unwrap_val(const T& v, std::false_type) noexcept {
+    return v;
+}
+
+template<typename T>
+inline typename iec_arith_traits<typename std::decay<T>::type>::value_type iec_unwrap_val(
+    const T& v, std::true_type) {
+    return iec_arith_traits<typename std::decay<T>::type>::get(v);
+}
+
+template<typename A, typename B>
+struct iec_any_wrapped : std::integral_constant<bool,
+    iec_arith_traits<typename std::decay<A>::type>::is_wrapped ||
+    iec_arith_traits<typename std::decay<B>::type>::is_wrapped> {};
+
+template<typename T>
+struct iec_is_arith_arg : std::integral_constant<bool,
+    std::is_arithmetic<typename iec_unwrapped_type<T>::type>::value> {};
+
+template<typename T>
+struct iec_is_int_arg : std::integral_constant<bool,
+    std::is_integral<typename iec_unwrapped_type<T>::type>::value> {};
+
+template<typename A, typename B>
+struct iec_arith_common {
+    using raw_a = typename iec_unwrapped_type<A>::type;
+    using raw_b = typename iec_unwrapped_type<B>::type;
+    using c0 = typename std::common_type<raw_a, raw_b>::type;
+    using type = typename std::conditional<std::is_same<c0, bool>::value, int, c0>::type;
+};
+
+}  // namespace detail
+
+template<typename A, typename B,
+    std::enable_if_t<detail::iec_is_arith_arg<A>::value && detail::iec_is_arith_arg<B>::value &&
+                     !detail::iec_any_wrapped<A, B>::value, int> = 0>
+constexpr inline typename detail::iec_arith_common<A, B>::type iec_div(const A& a, const B& b) {
+    using Common = typename detail::iec_arith_common<A, B>::type;
+    return detail::iec_checked_div_val(
+        static_cast<Common>(a), static_cast<Common>(b),
+        std::integral_constant<bool, std::is_integral<Common>::value>{},
+        std::integral_constant<bool, std::is_signed<Common>::value>{});
+}
+
+template<typename A, typename B,
+    std::enable_if_t<detail::iec_is_arith_arg<A>::value && detail::iec_is_arith_arg<B>::value &&
+                     detail::iec_any_wrapped<A, B>::value, int> = 0>
+inline IECVar<typename detail::iec_arith_common<A, B>::type> iec_div(const A& a, const B& b) {
+    using Common = typename detail::iec_arith_common<A, B>::type;
+    const Common lhs = static_cast<Common>(detail::iec_unwrap_val(
+        a, std::integral_constant<bool, iec_arith_traits<typename std::decay<A>::type>::is_wrapped>{}));
+    const Common rhs = static_cast<Common>(detail::iec_unwrap_val(
+        b, std::integral_constant<bool, iec_arith_traits<typename std::decay<B>::type>::is_wrapped>{}));
+    return IECVar<Common>(detail::iec_checked_div_val(
+        lhs, rhs,
+        std::integral_constant<bool, std::is_integral<Common>::value>{},
+        std::integral_constant<bool, std::is_signed<Common>::value>{}));
+}
+
+template<typename A, typename B,
+    std::enable_if_t<!(detail::iec_is_arith_arg<A>::value && detail::iec_is_arith_arg<B>::value), int> = 0>
+inline auto iec_div(const A& a, const B& b) -> decltype(a / b) {
+    return a / b;
+}
+
+template<typename A, typename B,
+    std::enable_if_t<detail::iec_is_int_arg<A>::value && detail::iec_is_int_arg<B>::value &&
+                     !detail::iec_any_wrapped<A, B>::value, int> = 0>
+constexpr inline typename detail::iec_arith_common<A, B>::type iec_mod(const A& a, const B& b) {
+    using Common = typename detail::iec_arith_common<A, B>::type;
+    return detail::iec_checked_mod_val(
+        static_cast<Common>(a), static_cast<Common>(b),
+        std::integral_constant<bool, std::is_signed<Common>::value>{});
+}
+
+template<typename A, typename B,
+    std::enable_if_t<detail::iec_is_int_arg<A>::value && detail::iec_is_int_arg<B>::value &&
+                     detail::iec_any_wrapped<A, B>::value, int> = 0>
+inline IECVar<typename detail::iec_arith_common<A, B>::type> iec_mod(const A& a, const B& b) {
+    using Common = typename detail::iec_arith_common<A, B>::type;
+    const Common lhs = static_cast<Common>(detail::iec_unwrap_val(
+        a, std::integral_constant<bool, iec_arith_traits<typename std::decay<A>::type>::is_wrapped>{}));
+    const Common rhs = static_cast<Common>(detail::iec_unwrap_val(
+        b, std::integral_constant<bool, iec_arith_traits<typename std::decay<B>::type>::is_wrapped>{}));
+    return IECVar<Common>(detail::iec_checked_mod_val(
+        lhs, rhs,
+        std::integral_constant<bool, std::is_signed<Common>::value>{}));
+}
+
+template<typename A, typename B,
+    std::enable_if_t<!(detail::iec_is_int_arg<A>::value && detail::iec_is_int_arg<B>::value), int> = 0>
+inline auto iec_mod(const A& a, const B& b) -> decltype(a % b) {
+    return a % b;
+}
+
+template<typename T>
+inline IECVar<T>& IECVar<T>::operator/=(T v) {
+    set(static_cast<T>(iec_div(get(), v)));
+    return *this;
+}
+
+template<typename T>
+inline IECVar<T>& IECVar<T>::operator%=(T v) {
+    set(static_cast<T>(iec_mod(get(), v)));
+    return *this;
+}
+
 // =============================================================================
 // Binary Operators
 // =============================================================================
@@ -400,13 +627,13 @@ inline IECVar<T> operator*(const IECVar<T>& a, const IECVar<T>& b) noexcept {
 }
 
 template<typename T>
-inline IECVar<T> operator/(const IECVar<T>& a, const IECVar<T>& b) noexcept {
-    return IECVar<T>(a.get() / b.get());
+inline IECVar<T> operator/(const IECVar<T>& a, const IECVar<T>& b) {
+    return IECVar<T>(static_cast<T>(iec_div(a.get(), b.get())));
 }
 
 template<typename T, typename = std::enable_if_t<std::is_integral<T>::value>>
-inline IECVar<T> operator%(const IECVar<T>& a, const IECVar<T>& b) noexcept {
-    return IECVar<T>(a.get() % b.get());
+inline IECVar<T> operator%(const IECVar<T>& a, const IECVar<T>& b) {
+    return IECVar<T>(static_cast<T>(iec_mod(a.get(), b.get())));
 }
 
 // Mixed-type arithmetic operators (IECVar<T> op T) and (T op IECVar<T>)
@@ -416,10 +643,10 @@ template<typename T> inline IECVar<T> operator-(const IECVar<T>& a, T b) noexcep
 template<typename T> inline IECVar<T> operator-(T a, const IECVar<T>& b) noexcept { return IECVar<T>(a - b.get()); }
 template<typename T> inline IECVar<T> operator*(const IECVar<T>& a, T b) noexcept { return IECVar<T>(a.get() * b); }
 template<typename T> inline IECVar<T> operator*(T a, const IECVar<T>& b) noexcept { return IECVar<T>(a * b.get()); }
-template<typename T> inline IECVar<T> operator/(const IECVar<T>& a, T b) noexcept { return IECVar<T>(a.get() / b); }
-template<typename T> inline IECVar<T> operator/(T a, const IECVar<T>& b) noexcept { return IECVar<T>(a / b.get()); }
-template<typename T, typename = std::enable_if_t<std::is_integral<T>::value>> inline IECVar<T> operator%(const IECVar<T>& a, T b) noexcept { return IECVar<T>(a.get() % b); }
-template<typename T, typename = std::enable_if_t<std::is_integral<T>::value>> inline IECVar<T> operator%(T a, const IECVar<T>& b) noexcept { return IECVar<T>(a % b.get()); }
+template<typename T> inline IECVar<T> operator/(const IECVar<T>& a, T b) { return IECVar<T>(static_cast<T>(iec_div(a.get(), b))); }
+template<typename T> inline IECVar<T> operator/(T a, const IECVar<T>& b) { return IECVar<T>(static_cast<T>(iec_div(a, b.get()))); }
+template<typename T, typename = std::enable_if_t<std::is_integral<T>::value>> inline IECVar<T> operator%(const IECVar<T>& a, T b) { return IECVar<T>(static_cast<T>(iec_mod(a.get(), b))); }
+template<typename T, typename = std::enable_if_t<std::is_integral<T>::value>> inline IECVar<T> operator%(T a, const IECVar<T>& b) { return IECVar<T>(static_cast<T>(iec_mod(a, b.get()))); }
 
 // =============================================================================
 // Comparison Operators

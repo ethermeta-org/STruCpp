@@ -70,6 +70,7 @@ interface CLIOptions {
   output?: string;
   debug: boolean;
   emitDebugProbes: boolean;
+  forbidExternal: boolean;
   lineMapping: boolean;
   lineDirectives: boolean;
   sourceComments: boolean;
@@ -141,6 +142,7 @@ function parseArgs(args: string[]): CLIOptions {
     inputs: [],
     debug: false,
     emitDebugProbes: false,
+    forbidExternal: false,
     lineMapping: true,
     lineDirectives: false,
     sourceComments: false,
@@ -173,6 +175,8 @@ function parseArgs(args: string[]): CLIOptions {
       options.debug = true;
     } else if (arg === "--emit-debug-probes") {
       options.emitDebugProbes = true;
+    } else if (arg === "--forbid-external") {
+      options.forbidExternal = true;
     } else if (arg === "--no-line-mapping") {
       options.lineMapping = false;
     } else if (arg === "--line-directives") {
@@ -308,6 +312,7 @@ Options:
   -o, --output <file>       Output file path (default: <input>.cpp)
   -d, --debug               Enable debug mode
   --emit-debug-probes       Engineering build: plc_debug_probe + statement map
+  --forbid-external         Reject {external ...} pragmas in ST sources
   --no-line-mapping         Disable line mapping
   --line-directives         Include #line directives in output
   --source-comments         Include ST source as comments
@@ -1069,6 +1074,7 @@ async function main(): Promise<void> {
   const compileOptions: Partial<CompileOptions> = {
     debug: options.debug,
     emitDebugProbes: options.emitDebugProbes,
+    forbidExternal: options.forbidExternal,
     lineMapping: options.lineMapping,
     lineDirectives: options.lineDirectives,
     sourceComments: options.sourceComments,

@@ -81,7 +81,7 @@ inline int64_t TIME_TO_D(IEC_TIME t) noexcept {
 // ---------------------------------------------------------------------------
 inline IEC_TIME ABS_TIME(IEC_TIME t) noexcept {
     const TIME_t ns = iec_unwrap(t);
-    return IEC_TIME(ns >= 0 ? ns : -ns);
+    return IEC_TIME(ns >= 0 ? ns : static_cast<TIME_t>(-static_cast<uint64_t>(ns)));
 }
 
 inline IEC_TIME ADD_TIME(IEC_TIME a, IEC_TIME b) noexcept {
@@ -98,15 +98,15 @@ inline IEC_TIME MUL_TIME(IEC_TIME t, S scalar) noexcept {
 }
 
 template<typename S>
-inline IEC_TIME DIV_TIME(IEC_TIME t, S scalar) noexcept {
-    return IEC_TIME(static_cast<TIME_t>(iec_unwrap(t) / scalar));
+inline IEC_TIME DIV_TIME(IEC_TIME t, S scalar) {
+    return IEC_TIME(static_cast<TIME_t>(iec_div(iec_unwrap(t), scalar)));
 }
 
 // DIVTIME(a, b) returns the integer count of `b`-durations that fit in `a`
 // (i.e. `floor(a / b)`).  Different return type from `DIV_TIME(t, scalar)`
 // because the operands carry units that cancel — the result is unitless.
-inline int64_t DIVTIME(IEC_TIME a, IEC_TIME b) noexcept {
-    return iec_unwrap(a) / iec_unwrap(b);
+inline int64_t DIVTIME(IEC_TIME a, IEC_TIME b) {
+    return static_cast<int64_t>(iec_div(iec_unwrap(a), iec_unwrap(b)));
 }
 
 // ---------------------------------------------------------------------------

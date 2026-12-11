@@ -125,7 +125,7 @@ describe('Phase 3.1 - Expression and Assignment Code Generation', () => {
       `;
       const result = compile(source);
       expect(result.success).toBe(true);
-      expect(result.cppCode).toContain('Y = X / 4;');
+      expect(result.cppCode).toContain('Y = strucpp::iec_div(X, static_cast<INT_t>(4));');
     });
 
     it('should generate MOD operator', () => {
@@ -137,7 +137,34 @@ describe('Phase 3.1 - Expression and Assignment Code Generation', () => {
       `;
       const result = compile(source);
       expect(result.success).toBe(true);
-      expect(result.cppCode).toContain('Y = X % 3;');
+      expect(result.cppCode).toContain('Y = strucpp::iec_mod(X, static_cast<INT_t>(3));');
+    });
+
+    it('should cast narrow literal -1 on division for overflow trap', () => {
+      const source = `
+        PROGRAM Test
+          VAR a : INT; b : SINT; y : INT; z : SINT; END_VAR
+          y := a / (-1);
+          z := b / (-1);
+        END_PROGRAM
+      `;
+      const result = compile(source);
+      expect(result.success).toBe(true);
+      expect(result.cppCode).toContain('Y = strucpp::iec_div(A, static_cast<INT_t>((-1)));');
+      expect(result.cppCode).toContain('Z = strucpp::iec_div(B, static_cast<SINT_t>((-1)));');
+    });
+
+    it('should reject {external} when forbidExternal is enabled', () => {
+      const source = `
+        PROGRAM Test
+          {external printf("hi"); }
+        END_PROGRAM
+      `;
+      const forbidden = compile(source, { forbidExternal: true });
+      expect(forbidden.success).toBe(false);
+      expect(forbidden.errors.some((e) => e.message.includes('{external}'))).toBe(true);
+      const allowed = compile(source);
+      expect(allowed.success).toBe(true);
     });
 
     it('should generate complex arithmetic expression', () => {

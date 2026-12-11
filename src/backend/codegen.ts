@@ -95,6 +95,17 @@ import {
   iecBaseToCppLiteral,
   translateIECString,
 } from "./codegen-utils.js";
+import { exactIntegerLiteralValue } from "../literal-utils.js";
+
+const NARROW_INT_BOUNDS: ReadonlyMap<string, readonly [bigint, bigint]> =
+  new Map([
+    ["SINT", [-128n, 127n]],
+    ["USINT", [0n, 255n]],
+    ["BYTE", [0n, 255n]],
+    ["INT", [-32768n, 32767n]],
+    ["UINT", [0n, 65535n]],
+    ["WORD", [0n, 65535n]],
+  ]);
 import {
   mangledMemberName,
   methodNamesByBlock,
@@ -5016,8 +5027,6 @@ export class CodeGenerator {
     "+": "+",
     "-": "-",
     "*": "*",
-    "/": "/",
-    MOD: "%",
     AND: "&",
     OR: "|",
     XOR: "^",
@@ -5062,6 +5071,13 @@ export class CodeGenerator {
     );
 
     if (expr.operator === "**") return this.powerCpp(expr, left, right);
+    if (expr.operator === "/" || expr.operator === "MOD") {
+      const lhs = this.generateDivOperand(expr.left, left, expr.right);
+      const rhs = this.generateDivOperand(expr.right, right, expr.left);
+      return expr.operator === "/"
+        ? `strucpp::iec_div(${lhs}, ${rhs})`
+        : `strucpp::iec_mod(${lhs}, ${rhs})`;
+    }
 
     const cppOp = CodeGenerator.BINARY_OP_MAP[expr.operator] ?? expr.operator;
 
@@ -5449,6 +5465,48 @@ export class CodeGenerator {
   }
 
   /** Returns true if expr is a bare literal (no typePrefix), possibly negated */
+  private untypedIntLiteralValue(expr: Expression): bigint | undefined {
+    let cur: Expression = expr;
+    let sign = 1n;
+    while (cur.kind === "ParenthesizedExpression") {
+      cur = cur.expression;
+    }
+    if (
+      cur.kind === "UnaryExpression" &&
+      (cur.operator === "-" || cur.operator === "+")
+    ) {
+      if (cur.operator === "-") sign = -sign;
+      cur = cur.operand;
+      while (cur.kind === "ParenthesizedExpression") {
+        cur = cur.expression;
+      }
+    }
+    if (
+      cur.kind === "LiteralExpression" &&
+      cur.literalType === "INT" &&
+      !cur.typePrefix
+    ) {
+      const val = exactIntegerLiteralValue(cur.rawValue);
+      return val !== undefined ? sign * val : undefined;
+    }
+    return undefined;
+  }
+
+  private generateDivOperand(
+    expr: Expression,
+    code: string,
+    sibling: Expression,
+  ): string {
+    const litVal = this.untypedIntLiteralValue(expr);
+    if (litVal === undefined) return code;
+    if (this.untypedIntLiteralValue(sibling) !== undefined) return code;
+    const siblingType = this.inferExprType(sibling)?.toUpperCase();
+    if (!siblingType) return code;
+    const bounds = NARROW_INT_BOUNDS.get(siblingType);
+    if (!bounds || litVal < bounds[0] || litVal > bounds[1]) return code;
+    return `static_cast<${siblingType}_t>(${code})`;
+  }
+
   private isBareLiteral(expr: Expression): boolean {
     const inner = expr.kind === "UnaryExpression" ? expr.operand : expr;
     return inner.kind === "LiteralExpression" && !inner.typePrefix;

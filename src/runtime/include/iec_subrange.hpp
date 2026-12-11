@@ -53,6 +53,8 @@ namespace strucpp {
  */
 template<typename BaseType, BaseType Lower, BaseType Upper>
 class IEC_SUBRANGE_Value {
+    static_assert(std::is_integral<BaseType>::value && !std::is_same<BaseType, bool>::value,
+                  "IEC subrange requires integral base type");
 public:
     using base_type = BaseType;
     static constexpr BaseType lower_bound = Lower;
@@ -153,12 +155,12 @@ public:
         return value_ * other.value_;
     }
     
-    constexpr BaseType operator/(const IEC_SUBRANGE_Value& other) const noexcept {
-        return value_ / other.value_;
+    BaseType operator/(const IEC_SUBRANGE_Value& other) const {
+        return static_cast<BaseType>(iec_div(value_, other.value_));
     }
     
-    constexpr BaseType operator%(const IEC_SUBRANGE_Value& other) const noexcept {
-        return value_ % other.value_;
+    BaseType operator%(const IEC_SUBRANGE_Value& other) const {
+        return static_cast<BaseType>(iec_mod(value_, other.value_));
     }
     
     // Arithmetic with base type
@@ -174,8 +176,8 @@ public:
         return value_ * val;
     }
     
-    constexpr BaseType operator/(BaseType val) const noexcept {
-        return value_ / val;
+    BaseType operator/(BaseType val) const {
+        return static_cast<BaseType>(iec_div(value_, val));
     }
     
     // Compound assignment (with range check)
@@ -191,8 +193,8 @@ public:
         return *this = value_ * val;
     }
     
-    IEC_SUBRANGE_Value& operator/=(BaseType val) noexcept {
-        return *this = value_ / val;
+    IEC_SUBRANGE_Value& operator/=(BaseType val) {
+        return *this = static_cast<BaseType>(iec_div(value_, val));
     }
     
     // Increment/decrement
@@ -236,6 +238,8 @@ public:
  */
 template<typename BaseType, BaseType Lower, BaseType Upper>
 class IEC_SUBRANGE_Var {
+    static_assert(std::is_integral<BaseType>::value && !std::is_same<BaseType, bool>::value,
+                  "IEC subrange requires integral base type");
 public:
     using value_type = IEC_SUBRANGE_Value<BaseType, Lower, Upper>;
     using base_type = BaseType;
@@ -256,10 +260,18 @@ public:
     explicit IEC_SUBRANGE_Var(value_type val) noexcept 
         : value_{val}, forced_{false}, forced_value_{} {}
     
-    IEC_SUBRANGE_Var(const IEC_SUBRANGE_Var&) = default;
-    IEC_SUBRANGE_Var(IEC_SUBRANGE_Var&&) = default;
-    IEC_SUBRANGE_Var& operator=(const IEC_SUBRANGE_Var&) = default;
-    IEC_SUBRANGE_Var& operator=(IEC_SUBRANGE_Var&&) = default;
+    IEC_SUBRANGE_Var(const IEC_SUBRANGE_Var& other) noexcept
+        : value_{other.get()}, forced_{false}, forced_value_{} {}
+    IEC_SUBRANGE_Var(IEC_SUBRANGE_Var&& other) noexcept
+        : value_{other.get()}, forced_{false}, forced_value_{} {}
+    IEC_SUBRANGE_Var& operator=(const IEC_SUBRANGE_Var& other) noexcept {
+        set(other.get());
+        return *this;
+    }
+    IEC_SUBRANGE_Var& operator=(IEC_SUBRANGE_Var&& other) noexcept {
+        set(other.get());
+        return *this;
+    }
     
     // Get current value (returns forced value if forced)
     value_type get() const noexcept {
@@ -268,11 +280,15 @@ public:
     
     // Set value (ignored if forced)
     void set(value_type v) noexcept {
-        value_ = v;
+        if (!forced_) {
+            value_ = v;
+        }
     }
     
     void set(BaseType v) noexcept {
-        value_ = v;
+        if (!forced_) {
+            value_ = v;
+        }
     }
     
     // Get underlying value (ignoring forcing)
@@ -351,6 +367,26 @@ public:
  */
 template<typename BaseType, BaseType Lower, BaseType Upper>
 using IEC_SUBRANGE = IEC_SUBRANGE_Var<BaseType, Lower, Upper>;
+
+template<typename BaseType, BaseType Lower, BaseType Upper>
+struct iec_arith_traits<IEC_SUBRANGE_Value<BaseType, Lower, Upper>,
+    std::enable_if_t<std::is_integral<BaseType>::value && !std::is_same<BaseType, bool>::value>> {
+    static constexpr bool is_wrapped = true;
+    using value_type = BaseType;
+    static constexpr BaseType get(const IEC_SUBRANGE_Value<BaseType, Lower, Upper>& v) noexcept {
+        return v.get();
+    }
+};
+
+template<typename BaseType, BaseType Lower, BaseType Upper>
+struct iec_arith_traits<IEC_SUBRANGE_Var<BaseType, Lower, Upper>,
+    std::enable_if_t<std::is_integral<BaseType>::value && !std::is_same<BaseType, bool>::value>> {
+    static constexpr bool is_wrapped = true;
+    using value_type = BaseType;
+    static BaseType get(const IEC_SUBRANGE_Var<BaseType, Lower, Upper>& v) noexcept {
+        return v.get().get();
+    }
+};
 
 /*
  * Example subrange type:

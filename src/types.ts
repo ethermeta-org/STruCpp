@@ -111,6 +111,12 @@ export interface CompileOptions {
    * `plc_debug_probe` calls and the debug map omits `pous` / `statements`.
    */
   emitDebugProbes?: boolean;
+
+  /**
+   * Reject `{external ...}` pragmas at compile time (used by sandboxed runtimes
+   * that forbid inline raw C++ escape hatches in user ST programs).
+   */
+  forbidExternal?: boolean;
 }
 
 /**

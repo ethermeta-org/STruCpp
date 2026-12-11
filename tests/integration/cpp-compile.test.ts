@@ -1795,6 +1795,98 @@ int main() {
     // Non-wrapping case (UINT vs INT — both promote to int)
     expect(stdout).toContain('eq_uint_neg=0');
   });
+
+  it('throws on integer division/modulo by zero and INT_MIN/-1 at runtime (C++14)', () => {
+    const source = `
+      PROGRAM DivTest
+        VAR
+          op : INT := 0;
+          a : DINT := 10;
+          b : DINT := 0;
+          outv : DINT := 0;
+          rout : REAL := 0.0;
+          ia : INT := -32768;
+          iout : INT := 0;
+          sa : SINT := -128;
+          sout : SINT := 0;
+          r1 : REAL := 8.0;
+          r2 : REAL := 2.0;
+          r3 : REAL := 3.0;
+          c : INT := 5;
+          d : INT := 2;
+          mux_sel : INT := 0;
+        END_VAR
+        IF op = 0 THEN
+          outv := a / b;
+        ELSIF op = 1 THEN
+          outv := a MOD b;
+        ELSIF op = 2 THEN
+          a := -2147483647 - 1;
+          b := -1;
+          outv := a / b;
+        ELSIF op = 3 THEN
+          rout := 10.0 / 0.0;
+        ELSIF op = 4 THEN
+          iout := ia / (-1);
+        ELSIF op = 5 THEN
+          sout := sa / (-1);
+        ELSIF op = 6 THEN
+          iout := DIV(c, 0);
+        ELSIF op = 7 THEN
+          iout := MOD(c, 0);
+        ELSIF op = 8 THEN
+          iout := ADD(c / d, 1);
+          iout := MUX(mux_sel, c / d, d);
+          rout := EXPT(r1 / r2, r3);
+          CASE c OF
+            10 / 2: iout := iout + 100;
+            10 MOD 3: iout := -1;
+          END_CASE;
+        END_IF;
+      END_PROGRAM
+    `;
+    const result = compile(source);
+    expect(result.success).toBe(true);
+    const mainCode = `
+#include <iostream>
+#include <cmath>
+int main() {
+    strucpp::Program_DIVTEST p;
+    int caught = 0;
+    p.OP = 0;
+    try { p.run(); } catch (const std::domain_error&) { caught++; }
+    p.OP = 1;
+    try { p.run(); } catch (const std::domain_error&) { caught++; }
+    p.OP = 2;
+    try { p.run(); } catch (const std::overflow_error&) { caught++; }
+    p.OP = 3;
+    p.run();
+    int is_inf = std::isinf(p.ROUT.get()) ? 1 : 0;
+    p.OP = 4;
+    try { p.run(); } catch (const std::overflow_error&) { caught++; }
+    p.OP = 5;
+    try { p.run(); } catch (const std::overflow_error&) { caught++; }
+    p.OP = 6;
+    try { p.run(); } catch (const std::domain_error&) { caught++; }
+    p.OP = 7;
+    try { p.run(); } catch (const std::domain_error&) { caught++; }
+    p.OP = 8;
+    p.run();
+    std::cout << caught << ":" << is_inf
+              << ":" << p.IOUT.get() << ":" << p.ROUT.get() << std::endl;
+    return 0;
+}
+`;
+    const out = compileAndRunHelper({
+      tempDir,
+      pchPath,
+      headerCode: result.headerCode,
+      cppCode: result.cppCode,
+      testName: 'checked_div_mod_rt',
+      mainCode,
+    });
+    expect(out).toBe('7:1:102:64');
+  });
 });
 
 /**
