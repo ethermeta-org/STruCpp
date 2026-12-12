@@ -343,6 +343,7 @@ export class STParser extends CstParser {
         { ALT: () => this.CONSUME(tokens.VAR_IN_OUT) },
         { ALT: () => this.CONSUME(tokens.VAR_TEMP) },
         { ALT: () => this.CONSUME(tokens.VAR_INST) },
+        { ALT: () => this.CONSUME(tokens.VAR_STAT) },
       ],
       IGNORE_AMBIGUITIES: true,
     });
@@ -470,6 +471,7 @@ export class STParser extends CstParser {
       { ALT: () => this.CONSUME(tokens.VAR_EXTERNAL) },
       { ALT: () => this.CONSUME(tokens.VAR_GLOBAL) },
       { ALT: () => this.CONSUME(tokens.VAR_TEMP) },
+      { ALT: () => this.CONSUME(tokens.VAR_STAT) },
     ]);
     // MANY, not OPTION: IEC and CODESYS both allow a combination, and
     // `VAR RETAIN PERSISTENT` is the form a converted CODESYS project actually
@@ -687,6 +689,7 @@ export class STParser extends CstParser {
     this.OR({
       DEF: [
         { ALT: () => this.SUBRULE(this.structType) },
+        { ALT: () => this.SUBRULE(this.unionType) },
         { ALT: () => this.SUBRULE(this.simpleEnumType) },
         {
           // POINTER TO ARRAY[...] OF T (must come before bare arrayType)
@@ -734,8 +737,21 @@ export class STParser extends CstParser {
   });
 
   /**
+   * Union type definition (parsed so analyzer can report a clear unsupported diagnostic)
+   */
+  public unionType = this.RULE("unionType", () => {
+    this.CONSUME(tokens.UNION);
+    this.MANY(() => {
+      this.SUBRULE(this.varDeclaration);
+    });
+    this.CONSUME(tokens.END_UNION);
+  });
+
+  /**
    * Simple enumeration type definition: (RED, YELLOW, GREEN)
-   * Optionally with default value: (RED, YELLOW, GREEN) := RED
+   * Optionally with trailing base type and default value:
+   *   (RED, YELLOW, GREEN) INT := GREEN
+   *   (RED, YELLOW, GREEN) INT := TrafficLight.GREEN
    */
   public simpleEnumType = this.RULE("simpleEnumType", () => {
     this.CONSUME(tokens.LParen);
@@ -744,9 +760,28 @@ export class STParser extends CstParser {
       DEF: () => this.SUBRULE(this.enumMember),
     });
     this.CONSUME(tokens.RParen);
+    this.OPTION2({
+      GATE: () => {
+        const t1 = this.LA(1).tokenType;
+        const t2 = this.LA(2).tokenType;
+        return (
+          t1 !== tokens.Assign &&
+          t1 !== tokens.Semicolon &&
+          t1 !== tokens.END_TYPE &&
+          !(t1 === tokens.Identifier && t2 === tokens.Colon)
+        );
+      },
+      DEF: () => {
+        this.SUBRULE(this.dataType);
+      },
+    });
     this.OPTION(() => {
       this.CONSUME(tokens.Assign);
       this.CONSUME(tokens.Identifier);
+      this.OPTION3(() => {
+        this.CONSUME(tokens.Dot);
+        this.CONSUME2(tokens.Identifier);
+      });
     });
   });
 
@@ -1181,7 +1216,8 @@ export class STParser extends CstParser {
       t === tokens.VAR_IN_OUT ||
       t === tokens.VAR_EXTERNAL ||
       t === tokens.VAR_GLOBAL ||
-      t === tokens.VAR_TEMP
+      t === tokens.VAR_TEMP ||
+      t === tokens.VAR_STAT
     );
   }
 

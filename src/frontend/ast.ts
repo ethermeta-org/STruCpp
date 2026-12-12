@@ -252,7 +252,8 @@ export type VarBlockType =
   | "VAR_EXTERNAL"
   | "VAR_GLOBAL"
   | "VAR_TEMP"
-  | "VAR_INST";
+  | "VAR_INST"
+  | "VAR_STAT";
 
 /**
  * Variable block (VAR, VAR_INPUT, etc.)
@@ -368,6 +369,7 @@ export interface InlineTypeOrigin {
  */
 export type TypeDefinition =
   | StructDefinition
+  | UnionDefinition
   | EnumDefinition
   | ArrayDefinition
   | SubrangeDefinition
@@ -378,6 +380,14 @@ export type TypeDefinition =
  */
 export interface StructDefinition extends ASTNode {
   kind: "StructDefinition";
+  fields: VarDeclaration[];
+}
+
+/**
+ * Union definition (parsed for explicit CODESYS unsupported diagnostic)
+ */
+export interface UnionDefinition extends ASTNode {
+  kind: "UnionDefinition";
   fields: VarDeclaration[];
 }
 

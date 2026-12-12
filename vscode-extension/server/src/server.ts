@@ -160,23 +160,58 @@ function updateLibraryPaths(): void {
  */
 function cacheLibraryArchives(libDirs: string[]): void {
   docManager.clearLibraryArchiveCache();
-  for (const libDir of libDirs) {
-    let entries: string[];
+  const bundledDirs = new Set(findLibraryPaths().map((p) => path.resolve(p)));
+  const collected: Array<{ isBundled: boolean; filePath: string; archive: ReturnType<typeof loadStlibFromFile> }> = [];
+  const collectStlibFile = (filePath: string, isBundled: boolean) => {
     try {
-      entries = fs.readdirSync(libDir);
+      const archive = loadStlibFromFile(filePath);
+      collected.push({ isBundled, filePath, archive });
+    } catch {
+      // Skip invalid archives
+    }
+  };
+  for (const libDir of libDirs) {
+    const isBundled = bundledDirs.has(path.resolve(libDir));
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(libDir, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const entry of entries) {
-      if (!entry.endsWith(".stlib")) continue;
-      const filePath = path.join(libDir, entry);
-      try {
-        const archive = loadStlibFromFile(filePath);
-        docManager.setLibraryArchiveCache(archive.manifest.name, archive, filePath);
-      } catch {
-        // Skip invalid archives
+      if (entry.isFile() && entry.name.endsWith(".stlib")) {
+        collectStlibFile(path.join(libDir, entry.name), isBundled);
+      } else if (!isBundled && entry.isDirectory()) {
+        const subDir = path.join(libDir, entry.name);
+        try {
+          for (const sub of fs.readdirSync(subDir, { withFileTypes: true })) {
+            if (sub.isFile() && sub.name.endsWith(".stlib")) {
+              collectStlibFile(path.join(subDir, sub.name), false);
+            }
+          }
+        } catch {
+          // Skip unreadable subdir
+        }
       }
     }
+  }
+  const nonBundledNames = new Set(
+    collected.filter((c) => !c.isBundled).map((c) => c.archive.manifest.name.toLowerCase()),
+  );
+  const nonBundledNs = new Set(
+    collected.filter((c) => !c.isBundled).map((c) => c.archive.manifest.namespace.toLowerCase()),
+  );
+  const suppressStandard = nonBundledNames.has("standard") || nonBundledNs.has("standard");
+  const suppressUtil = nonBundledNames.has("util") || nonBundledNs.has("util");
+  const suppressMc = nonBundledNames.has("mc") || nonBundledNs.has("mc");
+  for (const item of collected) {
+    if (item.isBundled) {
+      const lower = item.archive.manifest.name.toLowerCase();
+      if (suppressStandard && lower === "iec-standard-fb") continue;
+      if (suppressUtil && lower === "additional-function-blocks") continue;
+      if (suppressMc && lower === "plcopen-softmotion") continue;
+    }
+    docManager.setLibraryArchiveCache(item.archive.manifest.name, item.archive, item.filePath);
   }
 }
 

@@ -91,6 +91,7 @@ interface CLIOptions {
   builtin: boolean;
   decompileLib?: string;
   importLib?: string;
+  extractSources?: string;
   test: string[];
   defines: Record<string, number>;
 }
@@ -259,6 +260,12 @@ function parseArgs(args: string[]): CLIOptions {
       if (nextArg !== undefined) {
         options.importLib = nextArg;
       }
+    } else if (arg === "--extract-sources") {
+      i++;
+      const nextArg = args[i];
+      if (nextArg !== undefined) {
+        options.extractSources = nextArg;
+      }
     } else if (arg === "--define") {
       i++;
       const nextArg = args[i];
@@ -343,6 +350,7 @@ Library compilation:
 CODESYS import:
   --import-lib <path>       Import a CODESYS V2.3 (.lib) or V3 (.library) file
                             Requires --lib-name; -o sets output dir (default: cwd)
+  --extract-sources <dir>   Also write extracted .st sources into <dir>
 
 Testing:
   --test <file> [file2...]   Run tests from test file(s) against source files
@@ -483,14 +491,36 @@ const BUNDLED_LIB_NOT_DEFAULT = "plcopen-softmotion";
 function loadLibrariesForCompile(paths: string[]) {
   const bundled = findBundledLibsDir();
   const bundledResolved = bundled === null ? "" : resolve(bundled);
-  return paths.flatMap((libraryPath) => {
-    const archives = discoverStlibs(libraryPath);
-    if (resolve(libraryPath) !== bundledResolved) {
-      return archives;
+  const loadedPerDir = paths.map((libraryPath) => ({
+    resolved: resolve(libraryPath),
+    archives: discoverStlibs(libraryPath),
+  }));
+  const explicitArchives = loadedPerDir
+    .filter((entry) => entry.resolved !== bundledResolved)
+    .flatMap((entry) => entry.archives);
+  const explicitNames = new Set(
+    explicitArchives.map((a) => a.manifest.name.toLowerCase()),
+  );
+  const explicitNamespaces = new Set(
+    explicitArchives.map((a) => a.manifest.namespace.toLowerCase()),
+  );
+  const suppressStandardBundled =
+    explicitNames.has("standard") || explicitNamespaces.has("standard");
+  const suppressUtilBundled =
+    explicitNames.has("util") || explicitNamespaces.has("util");
+
+  return loadedPerDir.flatMap((entry) => {
+    if (entry.resolved !== bundledResolved) {
+      return entry.archives;
     }
-    return archives.filter(
-      (archive) => archive.manifest.name !== BUNDLED_LIB_NOT_DEFAULT,
-    );
+    return entry.archives.filter((archive) => {
+      const lower = archive.manifest.name.toLowerCase();
+      if (lower === BUNDLED_LIB_NOT_DEFAULT) return false;
+      if (suppressStandardBundled && lower === "iec-standard-fb") return false;
+      if (suppressUtilBundled && lower === "additional-function-blocks")
+        return false;
+      return true;
+    });
   });
 }
 
@@ -911,6 +941,12 @@ async function importLibMode(options: CLIOptions): Promise<void> {
   console.log(`Importing CODESYS library: ${options.importLib!}`);
 
   const libPath = resolve(options.importLib!);
+  if (/\.compiled-library$/i.test(libPath)) {
+    console.error(
+      "Error: Compiled CODESYS libraries (.compiled-library) do not contain ST source code and cannot be imported. Provide a source-bearing .library (V3) or .lib (V2.3) file.",
+    );
+    process.exit(1);
+  }
   const libBytes = readFileSync(libPath);
   const importResult = await importCodesysLibraryFromBytes(libBytes);
 
@@ -964,6 +1000,15 @@ async function importLibMode(options: CLIOptions): Promise<void> {
   };
   if (dependencies.length > 0) {
     stlibOpts.dependencies = dependencies;
+  }
+  if (options.extractSources) {
+    const extractDir = resolve(options.extractSources);
+    mkdirSync(extractDir, { recursive: true });
+    for (const src of importResult.sources) {
+      const safeName = basename(src.fileName);
+      if (!safeName || safeName === "." || safeName === "..") continue;
+      writeFileSync(join(extractDir, safeName), src.source, "utf-8");
+    }
   }
   // Forward the constants promoted from VAR_GLOBAL CONSTANT blocks (e.g. OSCAT's
   // STRING_LENGTH) so the dropped GVL's values are still available as constexpr

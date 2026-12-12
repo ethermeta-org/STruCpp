@@ -865,31 +865,38 @@ export function compileLibrary(
             ...text.spelling(fn.sourceSpan, fn.name),
             ...attributesOf(fn),
             returnType: fn.returnType.name,
-            parameters: fn.varBlocks.flatMap((block) =>
-              block.declarations.flatMap((decl) => {
-                const initialValue =
-                  decl.initialValue !== undefined
-                    ? serializeInitialValue(decl.initialValue)
-                    : undefined;
-                return decl.names.map((name, i) => ({
-                  name,
-                  ...(decl.nameSpans?.[i] !== undefined
-                    ? text.spelling(decl.nameSpans[i], name)
-                    : {}),
-                  type: decl.type.name,
-                  direction:
-                    block.blockType === "VAR_OUTPUT"
-                      ? "output"
-                      : block.blockType === "VAR_IN_OUT"
-                        ? "inout"
-                        : "input",
-                  // Present ⇒ optional input (default supplied); absent ⇒
-                  // mandatory. Preserved from user ST and CODESYS-imported ST.
-                  ...(initialValue !== undefined ? { initialValue } : {}),
-                  ...attributesOf(decl),
-                }));
-              }),
-            ),
+            parameters: fn.varBlocks
+              .filter(
+                (block) =>
+                  block.blockType === "VAR_INPUT" ||
+                  block.blockType === "VAR_OUTPUT" ||
+                  block.blockType === "VAR_IN_OUT",
+              )
+              .flatMap((block) =>
+                block.declarations.flatMap((decl) => {
+                  const initialValue =
+                    decl.initialValue !== undefined
+                      ? serializeInitialValue(decl.initialValue)
+                      : undefined;
+                  return decl.names.map((name, i) => ({
+                    name,
+                    ...(decl.nameSpans?.[i] !== undefined
+                      ? text.spelling(decl.nameSpans[i], name)
+                      : {}),
+                    type: decl.type.name,
+                    direction:
+                      block.blockType === "VAR_OUTPUT"
+                        ? "output"
+                        : block.blockType === "VAR_IN_OUT"
+                          ? "inout"
+                          : "input",
+                    // Present ⇒ optional input (default supplied); absent ⇒
+                    // mandatory. Preserved from user ST and CODESYS-imported ST.
+                    ...(initialValue !== undefined ? { initialValue } : {}),
+                    ...attributesOf(decl),
+                  }));
+                }),
+              ),
           },
           catByName,
         ),

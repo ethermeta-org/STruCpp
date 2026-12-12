@@ -143,7 +143,9 @@ async function importV3(data: Uint8Array): Promise<CodesysImportResult> {
       globalConstants,
       metadata: { format: "v3", pouCount: 0, guid, counts: {} },
       warnings,
-      errors: ["No POUs found in library archive."],
+      errors: [
+        "No ST source POUs found in library archive (compiled or source-stripped CODESYS libraries are not supported).",
+      ],
     };
   }
 

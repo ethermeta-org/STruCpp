@@ -20,6 +20,7 @@ import type {
   TypeDeclaration,
   TypeDefinition,
   StructDefinition,
+  UnionDefinition,
   EnumDefinition,
   EnumMember,
   ArrayDefinition,
@@ -842,6 +843,7 @@ export class ASTBuilder {
     else if (children.VAR_IN_OUT) blockType = "VAR_IN_OUT";
     else if (children.VAR_TEMP) blockType = "VAR_TEMP";
     else if (children.VAR_INST) blockType = "VAR_INST";
+    else if (children.VAR_STAT) blockType = "VAR_STAT";
 
     const isConstant = !!children.CONSTANT;
     const isPersistent = !!children.PERSISTENT;
@@ -982,18 +984,29 @@ export class ASTBuilder {
     if (!simpleEnumNode) return undefined;
     const children = simpleEnumNode.children as CstChildren;
     if (!children.Assign) return undefined;
-    // The enum members are Identifier tokens too; the default is the last one,
-    // the only Identifier that follows the Assign token.
     const assign = getFirstToken(children.Assign);
     const idents = getAllTokens(children.Identifier);
-    const defaultToken = assign
-      ? idents.find((t) => t.startOffset > assign.startOffset)
-      : undefined;
-    if (!defaultToken) return undefined;
+    const identsAfter = assign
+      ? idents.filter((t) => t.startOffset > assign.startOffset)
+      : [];
+    const first = identsAfter[0];
+    if (!first) return undefined;
+    const second = identsAfter[1];
+    if (second) {
+      return {
+        kind: "VariableExpression",
+        sourceSpan: spanStartingAt(first, tokenToSourceSpan(second)),
+        name: first.image,
+        subscripts: [],
+        fieldAccess: [second.image],
+        accessChain: [{ kind: "field", name: second.image }],
+        isDereference: false,
+      };
+    }
     return {
       kind: "VariableExpression",
-      sourceSpan: tokenToSourceSpan(defaultToken),
-      name: defaultToken.image,
+      sourceSpan: tokenToSourceSpan(first),
+      name: first.image,
       subscripts: [],
       fieldAccess: [],
       isDereference: false,
@@ -1002,7 +1015,7 @@ export class ASTBuilder {
 
   /**
    * Build a TypeDefinition from a singleTypeDeclaration CST node.
-   * Handles struct, enum (simple or typed), array, subrange, and alias types.
+   * Handles struct, union, enum (simple or typed), array, subrange, and alias types.
    */
   buildTypeDefinition(node: CstNode): TypeDefinition {
     const children = node.children as CstChildren;
@@ -1011,6 +1024,12 @@ export class ASTBuilder {
     const structNode = getFirstNode(children.structType);
     if (structNode) {
       return this.buildStructDefinition(structNode);
+    }
+
+    // Check for union type
+    const unionNode = getFirstNode(children.unionType);
+    if (unionNode) {
+      return this.buildUnionDefinition(unionNode);
     }
 
     // Check for simple enum type: (RED, YELLOW, GREEN)
@@ -1072,8 +1091,26 @@ export class ASTBuilder {
   }
 
   /**
+   * Build a UnionDefinition from a unionType CST node.
+   */
+  buildUnionDefinition(node: CstNode): UnionDefinition {
+    const children = node.children as CstChildren;
+    const fields: VarDeclaration[] = [];
+
+    for (const varDeclNode of getAllNodes(children.varDeclaration)) {
+      fields.push(this.buildVarDeclaration(varDeclNode));
+    }
+
+    return {
+      kind: "UnionDefinition",
+      sourceSpan: nodeToSourceSpan(node),
+      fields,
+    };
+  }
+
+  /**
    * Build an EnumDefinition from a simpleEnumType CST node.
-   * Handles: (RED, YELLOW, GREEN) or (A := 0, B := 1)
+   * Handles: (RED, YELLOW, GREEN), (A := 0, B := 1) INT, and optional := DefaultValue
    */
   buildSimpleEnumDefinition(node: CstNode): EnumDefinition {
     const children = node.children as CstChildren;
@@ -1083,16 +1120,27 @@ export class ASTBuilder {
       members.push(this.buildEnumMember(memberNode));
     }
 
-    // Check for default value: := DefaultValue
+    const baseTypeNode = getFirstNode(children.dataType);
+    const baseType = baseTypeNode
+      ? this.buildTypeReference(baseTypeNode)
+      : undefined;
+
+    // Check for default value: := DefaultValue or := Enum.DefaultValue
     let defaultValue: string | undefined;
-    const identifiers = getAllTokens(children.Identifier);
+    const assign = getFirstToken(children.Assign);
+    const identifiers = assign
+      ? getAllTokens(children.Identifier).filter(
+          (t) => t.startOffset > assign.startOffset,
+        )
+      : getAllTokens(children.Identifier);
     if (identifiers.length > 0) {
-      defaultValue = identifiers[0]?.image;
+      defaultValue = identifiers[identifiers.length - 1]?.image;
     }
 
     return {
       kind: "EnumDefinition",
       sourceSpan: nodeToSourceSpan(node),
+      ...(baseType !== undefined ? { baseType } : {}),
       members,
       ...(defaultValue !== undefined ? { defaultValue } : {}),
     };
@@ -1459,6 +1507,7 @@ export class ASTBuilder {
     else if (children.VAR_EXTERNAL) blockType = "VAR_EXTERNAL";
     else if (children.VAR_GLOBAL) blockType = "VAR_GLOBAL";
     else if (children.VAR_TEMP) blockType = "VAR_TEMP";
+    else if (children.VAR_STAT) blockType = "VAR_STAT";
 
     const isConstant = !!children.CONSTANT;
     const isPersistent = !!children.PERSISTENT;

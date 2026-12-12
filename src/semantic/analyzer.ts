@@ -11,6 +11,7 @@ import type {
   Argument,
   ArrayLiteralExpression,
   AssertCall,
+  Attribute,
   CompilationUnit,
   ElementaryType,
   EnumType,
@@ -87,6 +88,14 @@ import {
  * Parsed components of a located variable address.
  */
 /** What a method call is made on: the caller itself, its base, or an instance of `type`. */
+function hasAttribute(
+  attributes: readonly Attribute[] | undefined,
+  name: string,
+): boolean {
+  const lower = name.toLowerCase();
+  return attributes?.some((a) => a.name.toLowerCase() === lower) ?? false;
+}
+
 /** What an access names: a method or a property. */
 type MemberKind = "method" | "property";
 
@@ -367,6 +376,7 @@ export class SemanticAnalyzer {
   private typeChecker: TypeChecker;
   private stdRegistry = new StdFunctionRegistry();
   private enumMemberMap: Map<string, EnumMemberEntry> = new Map();
+  private qualifiedOnlyEnumMembers: Map<string, string> = new Map();
   /** Uppercase names of the TYPEs hoisted from the test file being analyzed. */
   private testTypeNames = new Set<string>();
   private errors: CompileError[] = [];
@@ -392,6 +402,7 @@ export class SemanticAnalyzer {
     this.errors = [];
     this.warnings = [];
     this.locatedVars = [];
+    this.qualifiedOnlyEnumMembers.clear();
 
     // Use provided symbol tables (with library symbols pre-registered) or create new ones
     if (existingSymbolTables) {
@@ -480,18 +491,27 @@ export class SemanticAnalyzer {
           typeDecl.definition.kind === "EnumDefinition" &&
           typeDecl.inline?.owner === undefined
         ) {
-          typeDecl.definition.members.forEach((member, index) => {
-            if (this.symbolTables.globalScope.hasLocal(member.name)) return;
-            this.symbolTables.globalScope.defineOrReplace({
-              name: member.name,
-              kind: "enumValue",
-              enumType: typeDecl.name,
-              // Ordinal default; explicit values (`MEMBER := 5`) are
-              // resolved by the analyzer's expression pass elsewhere
-              // and not consumed by autocomplete.
-              value: index,
+          if (hasAttribute(typeDecl.attributes, "qualified_only")) {
+            for (const member of typeDecl.definition.members) {
+              const key = member.name.toUpperCase();
+              if (!this.qualifiedOnlyEnumMembers.has(key)) {
+                this.qualifiedOnlyEnumMembers.set(key, typeDecl.name);
+              }
+            }
+          } else {
+            typeDecl.definition.members.forEach((member, index) => {
+              if (this.symbolTables.globalScope.hasLocal(member.name)) return;
+              this.symbolTables.globalScope.defineOrReplace({
+                name: member.name,
+                kind: "enumValue",
+                enumType: typeDecl.name,
+                // Ordinal default; explicit values (`MEMBER := 5`) are
+                // resolved by the analyzer's expression pass elsewhere
+                // and not consumed by autocomplete.
+                value: index,
+              });
             });
-          });
+          }
         }
       } catch (err) {
         if (err instanceof Error) {
@@ -511,7 +531,8 @@ export class SemanticAnalyzer {
         .filter(
           (t) =>
             t.definition.kind === "EnumDefinition" &&
-            t.inline?.owner === undefined,
+            t.inline?.owner === undefined &&
+            !hasAttribute(t.attributes, "qualified_only"),
         )
         .map((t) => ({
           name: t.name,
@@ -877,6 +898,7 @@ export class SemanticAnalyzer {
   private validateSemantics(ast: CompilationUnit): void {
     // Validate undeclared variable usage
     this.validateUndeclaredVariables(ast);
+    this.validateQualifiedOnlyInitializers(ast);
 
     // Validate located variables
     this.validateLocatedVariables(ast);
@@ -1744,7 +1766,12 @@ export class SemanticAnalyzer {
       //   VAR_EXTERNAL — a view onto a VAR_GLOBAL; that declaration is where
       //                  RETAIN belongs, and putting it here would suggest two
       //                  independent answers for one storage location.
-      const invalidRetainTypes = ["VAR_IN_OUT", "VAR_TEMP", "VAR_EXTERNAL"];
+      const invalidRetainTypes = [
+        "VAR_IN_OUT",
+        "VAR_TEMP",
+        "VAR_EXTERNAL",
+        "VAR_STAT",
+      ];
 
       if (invalidRetainTypes.includes(blockType)) {
         this.addError(
@@ -2159,6 +2186,38 @@ export class SemanticAnalyzer {
         this.validateOverrideAccess(fb, method, parentMethods, lookup, ast);
         this.validateMethodName(method, fb.name);
         this.validateMethodDefaults(method, fbLineage(fb.name, lookup));
+
+        if (hasAttribute(method.attributes, "call_after_init")) {
+          if (method.isAbstract) {
+            this.addError(
+              `Method '${method.name}' in '${fb.name}' has {attribute 'call_after_init'} and cannot be ABSTRACT.`,
+              method.sourceSpan.startLine,
+              method.sourceSpan.startCol,
+              method.sourceSpan.file,
+            );
+          }
+          for (const block of method.varBlocks) {
+            if (block.blockType === "VAR_IN_OUT") {
+              this.addError(
+                `Method '${method.name}' in '${fb.name}' with {attribute 'call_after_init'} cannot have VAR_IN_OUT parameters.`,
+                block.sourceSpan.startLine,
+                block.sourceSpan.startCol,
+                block.sourceSpan.file,
+              );
+            } else if (block.blockType === "VAR_INPUT") {
+              for (const decl of block.declarations) {
+                if (!decl.initialValue) {
+                  this.addError(
+                    `Method '${method.name}' in '${fb.name}' with {attribute 'call_after_init'} cannot have mandatory VAR_INPUT parameter '${decl.names.join(", ")}' without a default value.`,
+                    decl.sourceSpan.startLine,
+                    decl.sourceSpan.startCol,
+                    decl.sourceSpan.file,
+                  );
+                }
+              }
+            }
+          }
+        }
 
         // ABSTRACT method in non-abstract FB is an error
         if (method.isAbstract && !fb.isAbstract) {
@@ -3820,6 +3879,14 @@ export class SemanticAnalyzer {
           this.validateSingleTypeReference(field.type, `STRUCT '${typeName}'`);
         }
         break;
+      case "UnionDefinition":
+        this.addError(
+          `UNION type '${typeName}' is not supported by STruCpp (IECVar wrappers prevent raw byte-overlay unions); use explicit bit/byte helpers (e.g. Util.PACK/UNPACK, SHR/AND) instead.`,
+          def.sourceSpan.startLine,
+          def.sourceSpan.startCol,
+          def.sourceSpan.file,
+        );
+        break;
       case "ArrayDefinition":
         this.validateSingleTypeReference(
           def.elementType,
@@ -3847,6 +3914,63 @@ export class SemanticAnalyzer {
   // =============================================================================
   // Undeclared Variable Validation
   // =============================================================================
+
+  private validateQualifiedOnlyInitializers(ast: CompilationUnit): void {
+    if (this.qualifiedOnlyEnumMembers.size === 0) return;
+    const checkBlocks = (blocks: readonly VarBlock[], scope: Scope) => {
+      for (const block of blocks) {
+        for (const decl of block.declarations) {
+          const init = decl.initialValue;
+          if (!init || init.kind !== "VariableExpression") continue;
+          if (
+            init.typedLiteral ||
+            init.fieldAccess.length > 0 ||
+            (init.accessChain && init.accessChain.length > 0)
+          ) {
+            continue;
+          }
+          const upper = init.name.toUpperCase();
+          const hit = scope.lookup(upper);
+          if (hit && hit.kind !== "enumValue") continue;
+          const enumName = this.qualifiedOnlyEnumMembers.get(upper);
+          if (enumName) {
+            this.addError(
+              `Enum member '${init.name}' belongs to {attribute 'qualified_only'} enum '${enumName}'; use '${enumName}.${init.name}'.`,
+              init.sourceSpan.startLine,
+              init.sourceSpan.startCol,
+              init.sourceSpan.file,
+            );
+          }
+        }
+      }
+    };
+    checkBlocks(ast.globalVarBlocks, this.symbolTables.globalScope);
+    for (const prog of ast.programs) {
+      checkBlocks(
+        prog.varBlocks,
+        this.symbolTables.getProgramScope(prog.name) ??
+          this.symbolTables.globalScope,
+      );
+    }
+    for (const func of ast.functions) {
+      checkBlocks(
+        func.varBlocks,
+        this.symbolTables.getFunctionScope(func.name) ??
+          this.symbolTables.globalScope,
+      );
+    }
+    for (const fb of ast.functionBlocks) {
+      const fbScope =
+        this.symbolTables.getFBScope(fb.name) ?? this.symbolTables.globalScope;
+      checkBlocks(fb.varBlocks, fbScope);
+      for (const method of fb.methods) {
+        checkBlocks(
+          method.varBlocks,
+          this.symbolTables.getMethodScope(fb.name, method.name) ?? fbScope,
+        );
+      }
+    }
+  }
 
   /**
    * Validate that all variable references in POU bodies refer to declared variables.
@@ -4378,6 +4502,18 @@ export class SemanticAnalyzer {
       return;
     }
 
+    // 6b. Qualified-only enum members used unqualified
+    const qualifiedEnum = this.qualifiedOnlyEnumMembers.get(upper);
+    if (qualifiedEnum) {
+      this.addError(
+        `Enum member '${name}' belongs to {attribute 'qualified_only'} enum '${qualifiedEnum}'; use '${qualifiedEnum}.${name}'.`,
+        sourceSpan.startLine,
+        sourceSpan.startCol,
+        sourceSpan.file,
+      );
+      return;
+    }
+
     // 7. Not found
     this.addError(
       `Undeclared variable '${name}'`,
@@ -4402,6 +4538,7 @@ export class SemanticAnalyzer {
   ): { errors: CompileError[]; warnings: CompileError[] } {
     this.errors = [];
     this.warnings = [];
+    this.qualifiedOnlyEnumMembers.clear();
     this.symbolTables = sourceSymbolTables;
 
     // Build enum member map from source symbol tables for bare enum resolution
@@ -4414,7 +4551,20 @@ export class SemanticAnalyzer {
           undefined
       ) {
         const enumType = sym.resolvedType as EnumType;
-        enumDescriptors.push({ name: enumType.name, members: enumType.values });
+        const typeDecl = sym.declaration as TypeDeclaration | undefined;
+        if (hasAttribute(typeDecl?.attributes, "qualified_only")) {
+          for (const member of enumType.values) {
+            const key = member.toUpperCase();
+            if (!this.qualifiedOnlyEnumMembers.has(key)) {
+              this.qualifiedOnlyEnumMembers.set(key, enumType.name);
+            }
+          }
+        } else {
+          enumDescriptors.push({
+            name: enumType.name,
+            members: enumType.values,
+          });
+        }
       }
     }
     this.enumMemberMap = buildEnumMemberMap(enumDescriptors);

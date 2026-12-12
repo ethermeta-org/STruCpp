@@ -82,6 +82,7 @@ export interface ProjectVarDeclaration {
   isConstant: boolean;
   isRetain: boolean;
   isPersistent?: boolean;
+  isStatic?: boolean;
   address?: string;
   /** For inline ARRAY types (typeName like __INLINE_ARRAY_<T>) — bounds carried
    *  through so codegen can reconstruct Array1D<T, L, U>. Without this, a
@@ -264,6 +265,7 @@ export function toProjectVarDeclaration(
     isConstant: block.isConstant,
     isRetain: block.isRetain,
     ...(block.isPersistent ? { isPersistent: true } : {}),
+    ...(block.blockType === "VAR_STAT" ? { isStatic: true } : {}),
     ...(decl.initialValue !== undefined
       ? { initialValue: decl.initialValue }
       : {}),

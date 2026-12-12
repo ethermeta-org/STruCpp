@@ -1433,7 +1433,11 @@ export class CodeGenerator {
         const memberNames = td.definition.members.map((m) => m.name);
         const members = new Set(memberNames.map((m) => m.toUpperCase()));
         this.enumTypeMembers.set(td.name.toUpperCase(), members);
-        if (td.inline?.owner === undefined) {
+        const isQualifiedOnly =
+          td.attributes?.some(
+            (a) => a.name.toLowerCase() === "qualified_only",
+          ) ?? false;
+        if (td.inline?.owner === undefined && !isQualifiedOnly) {
           enumDescriptors.push({ name: td.name, members: memberNames });
         }
       }
@@ -2209,11 +2213,12 @@ export class CodeGenerator {
       for (const decl of block.declarations) {
         const cppType = this.mapVarDeclTypeToCpp(decl.type);
         const tag = this.elaboratedTagIfShadowed(decl.type.name, fbMemberNames);
+        const staticPrefix = block.blockType === "VAR_STAT" ? "static " : "";
         for (const name of decl.names) {
           const memberName = this.mangleMemberIfNeeded(name, decl.type.name);
           this.emitHeaderLineDirective(decl.sourceSpan.startLine);
           const memberLine = this.currentHeaderLine;
-          this.emitHeader(`    ${tag}${cppType} ${memberName};`);
+          this.emitHeader(`    ${staticPrefix}${tag}${cppType} ${memberName};`);
           this.recordHeaderLineMapping(decl.sourceSpan.startLine, memberLine);
         }
       }
@@ -2304,6 +2309,7 @@ export class CodeGenerator {
 
     // Generate member variables and collect located variables
     for (const block of prog.varBlocks) {
+      const staticPrefix = block.blockType === "VAR_STAT" ? "static " : "";
       for (const decl of block.declarations) {
         const cppType = this.mapVarDeclTypeToCpp(decl.type);
         for (const name of decl.names) {
@@ -2313,12 +2319,12 @@ export class CodeGenerator {
           if (decl.address) {
             // Generate variable with optional address comment
             this.emitHeader(
-              `    ${cppType} ${memberName};  // AT ${decl.address}`,
+              `    ${staticPrefix}${cppType} ${memberName};  // AT ${decl.address}`,
             );
             // Collect located variable info
             this.collectLocatedVar(name, decl, prog.name);
           } else {
-            this.emitHeader(`    ${cppType} ${memberName};`);
+            this.emitHeader(`    ${staticPrefix}${cppType} ${memberName};`);
           }
           this.recordHeaderLineMapping(decl.sourceSpan.startLine, memberLine);
         }
@@ -2677,16 +2683,21 @@ export class CodeGenerator {
       );
     }
 
-    // Declare local variables (VAR, VAR_TEMP)
+    // Declare local variables (VAR, VAR_TEMP, VAR_STAT)
     for (const block of method.varBlocks) {
-      if (block.blockType === "VAR" || block.blockType === "VAR_TEMP") {
+      if (
+        block.blockType === "VAR" ||
+        block.blockType === "VAR_TEMP" ||
+        block.blockType === "VAR_STAT"
+      ) {
+        const storage = block.blockType === "VAR_STAT" ? "static " : "";
         for (const decl of block.declarations) {
           for (const name of decl.names) {
             const cppType = this.mapVarDeclTypeToCpp(decl.type);
             const initValue = decl.initialValue
               ? ` = ${this.generateInitializer(decl.initialValue, cppType, decl.type.name)}`
               : "";
-            this.emit(`    ${cppType} ${name}${initValue};`);
+            this.emit(`    ${storage}${cppType} ${name}${initValue};`);
           }
         }
       }
@@ -2765,6 +2776,35 @@ export class CodeGenerator {
     }
   }
 
+  private emitStaticMemberDefinitions(
+    className: string,
+    varBlocks: readonly VarBlock[],
+    memberNames?: Set<string>,
+  ): void {
+    for (const block of varBlocks) {
+      if (block.blockType !== "VAR_STAT") continue;
+      for (const decl of block.declarations) {
+        const cppType = this.mapVarDeclTypeToCpp(decl.type);
+        const tag = memberNames
+          ? this.elaboratedTagIfShadowed(decl.type.name, memberNames)
+          : "";
+        const initExpr = decl.initialValue
+          ? this.generateInitializer(decl.initialValue, cppType, decl.type.name)
+          : undefined;
+        for (const name of decl.names) {
+          const memberName = this.mangleMemberIfNeeded(name, decl.type.name);
+          if (initExpr !== undefined) {
+            this.emit(
+              `${tag}${cppType} ${className}::${memberName} = ${initExpr};`,
+            );
+          } else {
+            this.emit(`${tag}${cppType} ${className}::${memberName};`);
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Generate implementation for a program.
    */
@@ -2772,10 +2812,17 @@ export class CodeGenerator {
     prog: CompilationUnit["programs"][0],
   ): void {
     this.enterDebugPou(prog.name);
+    this.emitStaticMemberDefinitions(`Program_${prog.name}`, prog.varBlocks);
     // Constructor
     this.emit(`Program_${prog.name}::Program_${prog.name}() {`);
     this.emit("    // Initialize variables");
     for (const block of prog.varBlocks) {
+      if (
+        block.blockType === "VAR_EXTERNAL" ||
+        block.blockType === "VAR_STAT"
+      ) {
+        continue;
+      }
       for (const decl of block.declarations) {
         if (decl.initialValue !== undefined) {
           const initExpr = this.generateInitializer(
@@ -2842,6 +2889,14 @@ export class CodeGenerator {
         .map((e) => e.name.toUpperCase()),
     );
 
+    const fbMemberNames = new Set<string>();
+    for (const block of fb.varBlocks) {
+      for (const decl of block.declarations) {
+        for (const n of decl.names) fbMemberNames.add(n.toUpperCase());
+      }
+    }
+    this.emitStaticMemberDefinitions(fb.name, fb.varBlocks, fbMemberNames);
+
     // Constructor with initializer list for variables with defaults
     const fbInits: string[] = [];
     // Bind each VAR_EXTERNAL pointer to the file-scope canonical global. The
@@ -2857,7 +2912,12 @@ export class CodeGenerator {
       }
     }
     for (const block of fb.varBlocks) {
-      if (block.blockType === "VAR_EXTERNAL") continue;
+      if (
+        block.blockType === "VAR_EXTERNAL" ||
+        block.blockType === "VAR_STAT"
+      ) {
+        continue;
+      }
       for (const decl of block.declarations) {
         if (decl.initialValue) {
           const cppType = this.mapTypeRefToCpp(decl.type);
@@ -2881,6 +2941,22 @@ export class CodeGenerator {
       this.emit(`${fb.name}::${fb.name}() {`);
     }
     this.emit("    // Initialize variables");
+    for (const method of fb.methods) {
+      if (
+        !method.isAbstract &&
+        method.attributes?.some(
+          (a) => a.name.toLowerCase() === "call_after_init",
+        )
+      ) {
+        const defaultArgs = this.orderCallArguments(
+          method.varBlocks,
+          [],
+          `method '${method.name}'`,
+          method.sourceSpan,
+        );
+        this.emit(`    this->${method.name}(${defaultArgs.join(", ")});`);
+      }
+    }
     this.emit("}");
     this.emit("");
 
@@ -2948,16 +3024,21 @@ export class CodeGenerator {
         func.returnType.name,
       );
 
-      // Declare local variables (VAR, VAR_TEMP) — same pattern as method locals
+      // Declare local variables (VAR, VAR_TEMP, VAR_STAT) — same pattern as method locals
       for (const block of func.varBlocks) {
-        if (block.blockType === "VAR" || block.blockType === "VAR_TEMP") {
+        if (
+          block.blockType === "VAR" ||
+          block.blockType === "VAR_TEMP" ||
+          block.blockType === "VAR_STAT"
+        ) {
+          const storage = block.blockType === "VAR_STAT" ? "static " : "";
           for (const decl of block.declarations) {
             for (const name of decl.names) {
               const cppType = this.mapVarDeclTypeToCpp(decl.type);
               const initValue = decl.initialValue
                 ? ` = ${this.generateInitializer(decl.initialValue, cppType, decl.type.name)}`
                 : "";
-              this.emit(`    ${cppType} ${name}${initValue};`);
+              this.emit(`    ${storage}${cppType} ${name}${initValue};`);
             }
           }
         }
@@ -3073,6 +3154,7 @@ export class CodeGenerator {
       this.emitHeader("    // Local variables");
       for (const decl of prog.varDeclarations) {
         const constQualifier = decl.isConstant ? "const " : "";
+        const staticPrefix = decl.isStatic ? "static " : "";
 
         const cppType = this.mapTypeRefToCpp(this.projectVarToTypeRef(decl));
         const memberName = this.mangleMemberIfNeeded(decl.name, decl.typeName);
@@ -3084,12 +3166,14 @@ export class CodeGenerator {
         const memberLine = this.currentHeaderLine;
         if (decl.address) {
           this.emitHeader(
-            `    ${constQualifier}${cppType} ${memberName};  // AT ${decl.address}`,
+            `    ${staticPrefix}${constQualifier}${cppType} ${memberName};  // AT ${decl.address}`,
           );
           // Collect located variable info
           this.collectLocatedVarFromModel(decl, prog.name);
         } else {
-          this.emitHeader(`    ${constQualifier}${cppType} ${memberName};`);
+          this.emitHeader(
+            `    ${staticPrefix}${constQualifier}${cppType} ${memberName};`,
+          );
         }
 
         if (stLine !== undefined) {
@@ -3196,6 +3280,21 @@ export class CodeGenerator {
       (p) => p.name.toUpperCase() === prog.name.toUpperCase(),
     );
 
+    // Out-of-line static member definitions for VAR_STAT
+    for (const decl of prog.varDeclarations) {
+      if (!decl.isStatic) continue;
+      const cppType = this.mapTypeRefToCpp(this.projectVarToTypeRef(decl));
+      const memberName = this.mangleMemberIfNeeded(decl.name, decl.typeName);
+      const initVal = this.projectVarInitializer(decl);
+      if (initVal) {
+        this.emit(
+          `${cppType} Program_${prog.name}::${memberName} = ${initVal};`,
+        );
+      } else {
+        this.emit(`${cppType} Program_${prog.name}::${memberName};`);
+      }
+    }
+
     // Constructor
     if (prog.varExternal.length > 0) {
       // Same metadata-aware type resolution as the matching declaration
@@ -3214,6 +3313,7 @@ export class CodeGenerator {
       // Initializer list
       const inits: string[] = [];
       for (const decl of prog.varDeclarations) {
+        if (decl.isStatic) continue;
         const initVal = this.projectVarInitializer(decl);
         if (initVal) {
           // Name the member as `generateProgramHeaderFromModel` declared it —
@@ -3245,6 +3345,7 @@ export class CodeGenerator {
       // Initializer list for local variables
       const inits: string[] = [];
       for (const decl of prog.varDeclarations) {
+        if (decl.isStatic) continue;
         const initVal = this.projectVarInitializer(decl);
         if (initVal) {
           // Name the member as `generateProgramHeaderFromModel` declared it —
