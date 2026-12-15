@@ -5289,7 +5289,6 @@ export class CodeGenerator {
     if (
       expr.object.kind === "VariableExpression" &&
       this.programExternals.has(expr.object.name.toUpperCase()) &&
-      expr.object.fieldAccess.length === 0 &&
       !expr.object.isDereference
     ) {
       const ptr = this.resolveVariableBaseName(expr.object.name);
@@ -5304,7 +5303,21 @@ export class CodeGenerator {
         objType !== undefined
           ? this.resolveMethodName(objType, expr.methodName)
           : this.resolveMethodNameGlobal(expr.methodName);
-      return `${ptr}->with_lock([&](auto* __glk){ return __glk->${method}(${args}); })`;
+      const hasTail =
+        expr.object.fieldAccess.length > 0 ||
+        expr.object.subscripts.length > 0 ||
+        (expr.object.accessChain !== undefined &&
+          expr.object.accessChain.length > 0);
+      if (!hasTail) {
+        return `${ptr}->with_lock([&](auto* __glk){ return __glk->${method}(${args}); })`;
+      }
+      const inner = this.renderAccessTail(
+        "(*__glk)",
+        expr.object,
+        expr.object.name.toUpperCase(),
+      );
+      const sep = this.memberAccessSeparator(objType);
+      return `${ptr}->with_lock([&](auto* __glk){ return ${inner}${sep}${method}(${args}); })`;
     }
     const obj = this.generateExpression(expr.object);
     const objType = this.methodCallObjectType(expr.object);
@@ -5990,11 +6003,15 @@ export class CodeGenerator {
       if (
         firstArg?.kind === "VariableExpression" &&
         this.programExternals.has(firstArg.name.toUpperCase()) &&
-        firstArg.fieldAccess.length === 0 &&
         !firstArg.isDereference
       ) {
         const ptr = this.resolveVariableBaseName(firstArg.name);
-        return `&(${ptr}->value)`;
+        const target = this.renderAccessTail(
+          `(${ptr}->value)`,
+          firstArg,
+          firstArg.name.toUpperCase(),
+        );
+        return `&(${target})`;
       }
       const args = expr.arguments.map((arg) =>
         this.generateExpression(arg.value),

@@ -852,5 +852,102 @@ double probe(double x) {
       expect(nmOut).not.toContain("pthread_mutex_lock");
       expect(nmOut).not.toContain("std::mutex");
     }, 60000);
+
+    it("lowers ADR() and method calls on subscripted/nested VAR_EXTERNAL in-place", () => {
+      const stSource = `
+TYPE
+  REC_T : STRUCT
+    VAL : DINT;
+  END_STRUCT;
+END_TYPE
+
+FUNCTION_BLOCK COUNTER_FB
+  VAR
+    N : DINT := 0;
+  END_VAR
+  METHOD PUBLIC INC : DINT
+    N := N + 1;
+    INC := N;
+  END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK OUTER_FB
+  VAR
+    CNT : COUNTER_FB;
+  END_VAR
+END_FUNCTION_BLOCK
+
+PROGRAM MAIN
+  VAR_EXTERNAL
+    G_ARR : ARRAY[0..2] OF DINT;
+    G_REC : REC_T;
+    G_OUTER : OUTER_FB;
+    G_FBS : ARRAY[0..1] OF COUNTER_FB;
+  END_VAR
+  VAR
+    P0 : __XWORD;
+    P2 : __XWORD;
+    PF : __XWORD;
+    R1 : DINT;
+    R2 : DINT;
+    R3 : DINT;
+    R4 : DINT;
+  END_VAR
+  P0 := ADR(G_ARR[0]);
+  P2 := ADR(G_ARR[2]);
+  PF := ADR(G_REC.VAL);
+  R1 := G_OUTER.CNT.INC();
+  R2 := G_OUTER.CNT.INC();
+  R3 := G_FBS[1].INC();
+  R4 := G_FBS[1].INC();
+END_PROGRAM
+
+CONFIGURATION CONFIG0
+  VAR_GLOBAL
+    G_ARR : ARRAY[0..2] OF DINT := [10, 20, 30];
+    G_REC : REC_T;
+    G_OUTER : OUTER_FB;
+    G_FBS : ARRAY[0..1] OF COUNTER_FB;
+  END_VAR
+  RESOURCE RES0 ON PLC
+    TASK MainTask(INTERVAL := T#10ms, PRIORITY := 1);
+    PROGRAM INST0 WITH MainTask : MAIN;
+  END_RESOURCE
+END_CONFIGURATION
+`;
+      const result = compile(stSource, { headerFileName: "generated.hpp" });
+      expect(result.errors.map((e) => e.message)).toEqual([]);
+      const genDir = path.join(tempDir, "ext_sub_nested");
+      fs.mkdirSync(genDir, { recursive: true });
+      fs.writeFileSync(path.join(genDir, "generated.hpp"), result.headerCode);
+      fs.writeFileSync(path.join(genDir, "generated.cpp"), result.cppCode);
+      fs.writeFileSync(
+        path.join(genDir, "main.cpp"),
+        `#include "generated.hpp"
+#include <cstdint>
+#include <iostream>
+int main() {
+    using namespace strucpp;
+    Configuration_CONFIG0 cfg;
+    cfg.INST0.run();
+    const bool p0_ok = (reinterpret_cast<uintptr_t>(cfg.INST0.P0.get()) == reinterpret_cast<uintptr_t>(&G_ARR.value.at(0)));
+    const bool p2_ok = (reinterpret_cast<uintptr_t>(cfg.INST0.P2.get()) == reinterpret_cast<uintptr_t>(&G_ARR.value.at(2)));
+    const bool pf_ok = (reinterpret_cast<uintptr_t>(cfg.INST0.PF.get()) == reinterpret_cast<uintptr_t>(&G_REC.value.VAL));
+    std::cout << p0_ok << " " << p2_ok << " " << pf_ok << " "
+              << (int)cfg.INST0.R1.get() << " " << (int)cfg.INST0.R2.get() << " "
+              << (int)cfg.INST0.R3.get() << " " << (int)cfg.INST0.R4.get() << " "
+              << (int)G_OUTER.value.CNT.N.get() << " " << (int)G_FBS.value.at(1).N.get() << std::endl;
+    return 0;
+}
+`,
+      );
+      const bin = path.join(genDir, "test_bin");
+      execSync(
+        `g++ -std=c++17 -O2 -Wall -Wextra -Werror -DSTRUCPP_THREADED -I"${genDir}" -I"${RUNTIME_INCLUDE_PATH}" "${path.join(genDir, "generated.cpp")}" "${path.join(genDir, "main.cpp")}" -o "${bin}" 2>&1`,
+        { encoding: "utf-8", env: cxxEnv },
+      );
+      const out = execSync(`"${bin}"`, { encoding: "utf-8" }).trim();
+      expect(out).toBe("1 1 1 1 2 1 2 2 2");
+    }, 30000);
   },
 );

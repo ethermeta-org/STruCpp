@@ -5,9 +5,8 @@
 // (mbed-based: Nano RP2040/33 BLE, Opta, GIGA, Portenta, Edge) is compiled under
 // `-std=gnu++14`. Do NOT use C++17/20 features unguarded (no `if constexpr`, no
 // `std::trait_v`, no inline variables, no <optional>/<variant>/<string_view>).
-// `auto` return-type deduction and generic/`decltype` trailing returns are C++14
-// and OK. Codegen emits with_lock() lambdas with CONCRETE parameter types (not
-// `auto*`) to stay portable.
+// `auto` return-type deduction and C++14 generic lambdas (`[&](auto* __glk)`)
+// are C++14 and OK.
 // ============================================================================
 
 /**

@@ -431,7 +431,7 @@ public:
      * needs to serve a value without copying it. Mirrors IECStringVar::c_str(),
      * which resolves the force the same way.
      */
-    const T* read_ptr() const noexcept { return forced_ ? &forced_value_ : &value_; }
+    const T* read_ptr() const noexcept { return is_forced() ? &forced_value_ : &value_; }
 
     // =========================================================================
     // Implicit Conversions
