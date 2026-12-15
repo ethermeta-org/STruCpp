@@ -1894,17 +1894,17 @@ export class CodeGenerator {
       );
     }
 
-    // Configuration VAR_GLOBALs as file-scope singletons — emitted before the
-    // FB/program classes so their bodies (and FB constructors that bind a
-    // VAR_EXTERNAL pointer to a global) can name them.
-    this.emitFileScopeGlobals();
-
     // Generate function block class declarations (topologically sorted by dependency)
     for (const fb of this.sortedFBs) {
       this.emitHeaderChunkMarker("begin", "functionBlock", fb.name);
       this.generateFBHeaderDeclaration(fb);
       this.emitHeaderChunkMarker("end", "functionBlock", fb.name);
     }
+
+    // Configuration VAR_GLOBALs as file-scope singletons — emitted after FB
+    // class definitions so GlobalVar<FB> has a complete type, and before
+    // program/configuration constructors in generated.cpp bind them.
+    this.emitFileScopeGlobals();
 
     // Generate program class declarations
     if (this.projectModel) {
@@ -3474,7 +3474,7 @@ export class CodeGenerator {
           this.emitHeader(
             "// Configuration VAR_GLOBAL storage — file-scope so every POU " +
               "(program or nested function block) reaches the one canonical " +
-              "GlobalVar<V> (value + mutex).",
+              "GlobalVar<V> (lock-free).",
           );
           emittedAny = true;
         }
@@ -5286,6 +5286,26 @@ export class CodeGenerator {
         );
       }
     }
+    if (
+      expr.object.kind === "VariableExpression" &&
+      this.programExternals.has(expr.object.name.toUpperCase()) &&
+      expr.object.fieldAccess.length === 0 &&
+      !expr.object.isDereference
+    ) {
+      const ptr = this.resolveVariableBaseName(expr.object.name);
+      const objType = this.methodCallObjectType(expr.object);
+      const args = this.methodCallArguments(
+        objType,
+        expr.methodName,
+        expr.arguments,
+        expr.sourceSpan,
+      ).join(", ");
+      const method =
+        objType !== undefined
+          ? this.resolveMethodName(objType, expr.methodName)
+          : this.resolveMethodNameGlobal(expr.methodName);
+      return `${ptr}->with_lock([&](auto* __glk){ return __glk->${method}(${args}); })`;
+    }
     const obj = this.generateExpression(expr.object);
     const objType = this.methodCallObjectType(expr.object);
     const args = this.methodCallArguments(
@@ -5930,6 +5950,9 @@ export class CodeGenerator {
         return `this->${resolvedMethod}(${args.join(", ")})`;
       } else if (prefix.toUpperCase() === "SUPER" && this.currentFBExtends) {
         return `${cppScopedName(this.currentFBExtends)}::${resolvedMethod}(${args.join(", ")})`;
+      } else if (this.programExternals.has(prefixUpper)) {
+        const ptr = this.resolveVariableBaseName(prefix);
+        return `${ptr}->with_lock([&](auto* __glk){ return __glk->${resolvedMethod}(${args.join(", ")}); })`;
       } else {
         return `${prefix}${this.memberAccessSeparator(varType)}${resolvedMethod}(${args.join(", ")})`;
       }
@@ -5959,8 +5982,20 @@ export class CodeGenerator {
       return `${this.calleeName(expr)}(${ordered.join(", ")})`;
     }
 
-    // 0. ADR(x) → &(x) (CODESYS address-of operator)
+    // 0. ADR(x) → &(x) (CODESYS address-of operator).
+    // For VAR_EXTERNAL globals (GlobalVar<V>*), take the address of the
+    // canonical `value` instead of the rvalue copy returned by `read()`.
     if (nameUpper === "ADR") {
+      const firstArg = expr.arguments[0]?.value;
+      if (
+        firstArg?.kind === "VariableExpression" &&
+        this.programExternals.has(firstArg.name.toUpperCase()) &&
+        firstArg.fieldAccess.length === 0 &&
+        !firstArg.isDereference
+      ) {
+        const ptr = this.resolveVariableBaseName(firstArg.name);
+        return `&(${ptr}->value)`;
+      }
       const args = expr.arguments.map((arg) =>
         this.generateExpression(arg.value),
       );

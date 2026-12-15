@@ -44,6 +44,9 @@
 
 #include "iec_types.hpp"
 #include "iec_fault.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #if STRUCPP_HAS_EXCEPTIONS
 #include <stdexcept>
@@ -128,6 +131,79 @@ constexpr inline T iec_checked_mod_val(T a, T b, std::false_type /*unsigned*/) {
     return static_cast<T>(a % b);
 }
 
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+typedef uint8_t  atomic_u8_t  __attribute__((__may_alias__));
+typedef uint16_t atomic_u16_t __attribute__((__may_alias__));
+typedef uint32_t atomic_u32_t __attribute__((__may_alias__));
+typedef uint64_t atomic_u64_t __attribute__((__may_alias__));
+
+template<std::size_t N> struct atomic_uint_for;
+template<> struct atomic_uint_for<1> { using type = atomic_u8_t; };
+template<> struct atomic_uint_for<2> { using type = atomic_u16_t; };
+template<> struct atomic_uint_for<4> { using type = atomic_u32_t; };
+template<> struct atomic_uint_for<8> { using type = atomic_u64_t; };
+
+template<typename T>
+struct is_atomic_scalar : std::integral_constant<bool,
+    std::is_trivially_copyable<T>::value &&
+    (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8) &&
+    (alignof(T) >= sizeof(T))> {};
+
+template<typename T>
+inline T atomic_load_impl(const T& slot, std::true_type) noexcept {
+    using U = typename atomic_uint_for<sizeof(T)>::type;
+    static_assert(sizeof(T) == sizeof(U), "atomic scalar width mismatch");
+    static_assert(alignof(T) >= alignof(U), "atomic scalar alignment insufficient");
+    const U bits = __atomic_load_n(reinterpret_cast<const U*>(&slot), __ATOMIC_ACQUIRE);
+    T out;
+    std::memcpy(&out, &bits, sizeof(T));
+    return out;
+}
+
+template<typename T>
+inline T atomic_load_impl(const T& slot, std::false_type) noexcept {
+    return slot;
+}
+
+template<typename T>
+inline void atomic_store_impl(T& slot, T v, std::true_type) noexcept {
+    using U = typename atomic_uint_for<sizeof(T)>::type;
+    static_assert(sizeof(T) == sizeof(U), "atomic scalar width mismatch");
+    static_assert(alignof(T) >= alignof(U), "atomic scalar alignment insufficient");
+    U bits = 0;
+    std::memcpy(&bits, &v, sizeof(T));
+    __atomic_store_n(reinterpret_cast<U*>(&slot), bits, __ATOMIC_RELEASE);
+}
+
+template<typename T>
+inline void atomic_store_impl(T& slot, T v, std::false_type) noexcept {
+    slot = v;
+}
+
+template<typename T>
+inline T atomic_load_scalar(const T& slot) noexcept {
+    return atomic_load_impl(slot, is_atomic_scalar<T>{});
+}
+
+template<typename T>
+inline void atomic_store_scalar(T& slot, T v) noexcept {
+    atomic_store_impl(slot, v, is_atomic_scalar<T>{});
+}
+
+inline bool atomic_load_bool(const bool& flag) noexcept {
+    static_assert(sizeof(bool) == sizeof(atomic_u8_t), "bool must be 1 byte");
+    static_assert(alignof(bool) >= alignof(atomic_u8_t), "bool alignment");
+    return __atomic_load_n(reinterpret_cast<const atomic_u8_t*>(&flag), __ATOMIC_ACQUIRE) != 0;
+}
+
+inline void atomic_store_bool(bool& flag, bool v) noexcept {
+    static_assert(sizeof(bool) == sizeof(atomic_u8_t), "bool must be 1 byte");
+    static_assert(alignof(bool) >= alignof(atomic_u8_t), "bool alignment");
+    __atomic_store_n(reinterpret_cast<atomic_u8_t*>(&flag),
+                     static_cast<uint8_t>(v ? 1u : 0u), __ATOMIC_RELEASE);
+}
+#endif
+
 }  // namespace detail
 
 // =============================================================================
@@ -159,6 +235,15 @@ public:
 
     /** Construct with initial value (non-explicit to allow IEC_INT val = 10 syntax) */
     IECVar(T v) noexcept : value_{v}, forced_{false}, forced_value_{} {}
+
+    /** Construct pointer-width integer IECVar (__XWORD / ULINT / LWORD) from a
+     *  raw pointer produced by ADR(x) when passed directly to a __XWORD param. */
+    template<typename U, typename V = T, std::enable_if_t<
+        std::is_integral<V>::value && sizeof(V) >= sizeof(std::uintptr_t)
+        && !std::is_same<V, bool>::value, int> = 0>
+    IECVar(const U* p) noexcept
+        : value_{static_cast<T>(reinterpret_cast<std::uintptr_t>(p))},
+          forced_{false}, forced_value_{} {}
 
     /** Cross-type converting constructor: IECVar<SINT_t> → IECVar<INT_t> etc.
      *  Enables implicit widening when struct fields (now IECVar-wrapped) are passed
@@ -225,7 +310,38 @@ public:
      * Useful for debugging to see what the program would have set.
      */
     T get_underlying() const noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        return detail::atomic_load_scalar(value_);
+#else
         return value_;
+#endif
+    }
+
+    /**
+     * Lock-free cross-task atomic read/write helpers used by GlobalVar<IECVar<T>>.
+     * Enforces release/acquire ordering on forced_ and bit-cast width-matched
+     * atomic loads/stores on value_ and forced_value_ (never treating the full
+     * 24-byte IECVar<LREAL> wrapper as a single 8-byte object).
+     */
+    T atomic_get() const noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        if (detail::atomic_load_bool(forced_)) {
+            return detail::atomic_load_scalar(forced_value_);
+        }
+        return detail::atomic_load_scalar(value_);
+#else
+        return get();
+#endif
+    }
+
+    void atomic_set(T v) noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        if (!detail::atomic_load_bool(forced_)) {
+            detail::atomic_store_scalar(value_, v);
+        }
+#else
+        set(v);
+#endif
     }
 
     // =========================================================================
@@ -240,29 +356,46 @@ public:
      * or read_ptr(), not raw_ptr().
      */
     void force(T v) noexcept {
-        forced_ = true;
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        detail::atomic_store_scalar(forced_value_, v);
+        detail::atomic_store_bool(forced_, true);
+#else
         forced_value_ = v;
+        forced_ = true;
+#endif
     }
 
     /**
      * Remove forcing and return to normal operation.
      */
     void unforce() noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        detail::atomic_store_bool(forced_, false);
+#else
         forced_ = false;
+#endif
     }
 
     /**
      * Check if the variable is currently forced.
      */
     bool is_forced() const noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        return detail::atomic_load_bool(forced_);
+#else
         return forced_;
+#endif
     }
 
     /**
      * Get the forced value (only valid if is_forced() is true).
      */
     T get_forced_value() const noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        return detail::atomic_load_scalar(forced_value_);
+#else
         return forced_value_;
+#endif
     }
 
     // =========================================================================

@@ -743,5 +743,114 @@ int main() {
       expect(lines.bad).toBe(0);
       expect(lines.progressed).toBe(1);
     }, 60000);
+
+    it("keeps LREAL and BOOL lock-free and tear-free under concurrent write + force/unforce, and C++14 clean", () => {
+      const source = `
+#include "iec_global.hpp"
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <thread>
+#include <vector>
+
+using namespace strucpp;
+
+static GlobalVar<IEC_LREAL> g_lreal{0.0};
+static GlobalVar<IEC_BOOL> g_flag{false};
+static std::atomic<bool> stop{false};
+static std::atomic<uint64_t> bad{0};
+static std::atomic<uint64_t> reads{0};
+
+int main() {
+    static_assert(sizeof(GlobalVar<IEC_LREAL>) == sizeof(IEC_LREAL),
+                  "GlobalVar must not carry std::mutex");
+    const double kA = 123456.789012345;
+    const double kB = -987654.321098765;
+    const double kF = 42.25;
+    g_lreal.write(kA);
+
+    std::thread writer([&] {
+        bool flip = false;
+        while (!stop.load(std::memory_order_relaxed)) {
+            g_lreal.write(flip ? kA : kB);
+            g_flag.write(flip);
+            flip = !flip;
+        }
+    });
+
+    std::thread forcer([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            g_lreal.with_lock([&](IEC_LREAL* v) { v->force(kF); return 0; });
+            g_flag.with_lock([&](IEC_BOOL* v) { v->force(true); return 0; });
+            g_lreal.with_lock([&](IEC_LREAL* v) { v->unforce(); return 0; });
+            g_flag.with_lock([&](IEC_BOOL* v) { v->unforce(); return 0; });
+        }
+    });
+
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 3; ++i) {
+        readers.emplace_back([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                double seen = g_lreal.read().get();
+                bool f = g_flag.read().get();
+                (void)f;
+                if (seen != kA && seen != kB && seen != kF) {
+                    bad.fetch_add(1, std::memory_order_relaxed);
+                }
+                reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    stop.store(true, std::memory_order_relaxed);
+    writer.join();
+    forcer.join();
+    for (auto& r : readers) r.join();
+
+    std::cout << "bad=" << bad.load() << std::endl;
+    std::cout << "progressed=" << (reads.load() > 1000 ? 1 : 0) << std::endl;
+    return 0;
+}
+`;
+      const out = compileAndRunThreaded(source, "global_lreal_bool_lockfree");
+      const lines = Object.fromEntries(
+        out.split("\n").map((l) => {
+          const [k, v] = l.trim().split("=");
+          return [k, Number(v)];
+        }),
+      );
+      expect(lines.bad).toBe(0);
+      expect(lines.progressed).toBe(1);
+
+      // Verify strict C++14 compilation (-std=gnu++14 -Wall -Wextra -Werror) and zero pthread_mutex_lock.
+      const cpp14Src = path.join(tempDir, "global_cpp14_check.cpp");
+      const cpp14Obj = path.join(tempDir, "global_cpp14_check.o");
+      fs.writeFileSync(
+        cpp14Src,
+        `
+#include "iec_global.hpp"
+using namespace strucpp;
+struct S { IEC_DINT a; IEC_LREAL b; };
+GlobalVar<IEC_BOOL> g_b{false};
+GlobalVar<IEC_LREAL> g_d{1.5};
+GlobalVar<S> g_s;
+double probe(double x) {
+    g_b.write(true);
+    g_d.write(x);
+    g_s.with_lock([&](S* p) { p->b = x; return 0; });
+    return g_d.read().get() + (g_b.read().get() ? 1.0 : 0.0);
+}
+`,
+      );
+      execSync(
+        `g++ -std=gnu++14 -O2 -Wall -Wextra -Werror -DSTRUCPP_THREADED -I"${RUNTIME_INCLUDE_PATH}" -c "${cpp14Src}" -o "${cpp14Obj}" 2>&1`,
+        { encoding: "utf-8", env: cxxEnv },
+      );
+      const nmOut = execSync(`nm -u "${cpp14Obj}"`, { encoding: "utf-8" });
+      expect(nmOut).not.toContain("pthread_mutex_lock");
+      expect(nmOut).not.toContain("std::mutex");
+    }, 60000);
   },
 );
