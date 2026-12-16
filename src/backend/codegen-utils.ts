@@ -6,6 +6,9 @@
 
 import { exactIntegerLiteralValue } from "../literal-utils.js";
 
+/** Name of the configuration object the runtime defines, which the debug table and instance paths reach. */
+export const CONFIG_GLOBAL_NAME = "g_config";
+
 /**
  * C++ nested namespace for a user library, or undefined when the archive
  * stays flat inside `namespace strucpp` (iec-standard-fb and other builtins).

@@ -435,7 +435,7 @@ describe.skipIf(!hasGpp)("library interface consumption", () => {
         name: "gate-derived",
         version: "1.0.0",
         namespace: "GATEDER",
-        dependencies: [gate.archive],
+        dependencies: [iface.archive, gate.archive],
       },
     );
     expect(

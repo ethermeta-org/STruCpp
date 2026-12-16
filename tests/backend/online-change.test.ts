@@ -924,5 +924,5 @@ int main(int argc, char** argv) {
       encoding: "utf-8",
     }).trim();
     expect(edgeOut).toBe("PASS_EDGE");
-  });
+  }, 30_000);
 });

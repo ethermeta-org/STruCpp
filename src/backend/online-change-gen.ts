@@ -1003,9 +1003,12 @@ export function generateOnlineChangeSection(
         const key = varName.toUpperCase();
         if (seenGlobals.has(key)) continue;
         seenGlobals.add(key);
+        const cppExpr = block.isConstant
+          ? `::${projectNs}::${varName}`
+          : `::${projectNs}::${varName}.value`;
         visitTypeRef(
           key,
-          `::${projectNs}::${varName}`,
+          cppExpr,
           decl.type,
           declFlags,
           false,

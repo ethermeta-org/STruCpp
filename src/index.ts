@@ -23,6 +23,11 @@ import { transpileILSource } from "./il/il-transpiler.js";
 import { buildProjectModel } from "./project-model.js";
 import { DuplicateSymbolError, SymbolTables } from "./semantic/symbol-table.js";
 import { SemanticAnalyzer } from "./semantic/analyzer.js";
+import { isHostOwned } from "./semantic/instance-paths.js";
+import type {
+  InstancePathEntry,
+  InstancePathOptions,
+} from "./semantic/instance-paths.js";
 import { CodeGenerator } from "./backend/codegen.js";
 import {
   debugStatementMapError,
@@ -41,12 +46,24 @@ import type {
 } from "./frontend/ast.js";
 import { mergeCompilationUnits } from "./merge.js";
 import { lowerInlineTypes } from "./frontend/lower-inline-types.js";
+import { applyTypeDefaults } from "./frontend/type-defaults.js";
 import { walkAST } from "./ast-utils.js";
 import {
   libraryInterfaceDeclarations,
   registerLibrarySymbols,
 } from "./library/library-loader.js";
-import type { StlibArchive } from "./library/library-manifest.js";
+import type {
+  HeaderRequirement,
+  LibraryChunk,
+  StlibArchive,
+} from "./library/library-manifest.js";
+import {
+  chunkHeaders,
+  findUnmetRequirements,
+  formatUnmetRequirement,
+  RequirementIndex,
+  type UnmetRequirement,
+} from "./library/library-requirements.js";
 import { annotateErrorsWithPouContext } from "./diagnostic-pou-context.js";
 
 /**
@@ -104,6 +121,41 @@ function validateCompileOptions(options: CompileOptions): void {
 // Library tree-shaking: only include libraries whose symbols are referenced
 // ---------------------------------------------------------------------------
 
+/** What the unit's library use resolved to: the chunks to emit, requirement errors, and host headers to include. */
+interface UsedSymbols {
+  /** Reachable chunks, by library name. */
+  byLibrary: Map<string, Set<string>>;
+  /** One error per unmet requirement of a library POU the unit uses. */
+  errors: CompileError[];
+  /** Headers the reachable chunks need, in archive and chunk order. */
+  chunkHeaders: string[];
+}
+
+/** How the unit names a symbol: calls it, reads it as a variable, or names it as a type or base. */
+type ReferenceKind = "call" | "variable" | "type";
+
+/**
+ * Whether a reference of these kinds is a use of a chunk of this kind, rather than another symbol of the same name
+ * (a local variable named like a library block, say).
+ */
+function referencesChunk(
+  kinds: ReadonlySet<ReferenceKind>,
+  chunkKind: LibraryChunk["kind"],
+): boolean {
+  switch (chunkKind) {
+    case "function":
+      return kinds.has("call");
+    case "functionBlock":
+      return kinds.has("type");
+    case "interface":
+      return kinds.has("type");
+    case "type":
+      return kinds.has("type") || kinds.has("variable");
+    case "inlineGlobal":
+      return kinds.has("variable");
+  }
+}
+
 /**
  * Function-level tree-shake: determine which library chunks are
  * reachable from the user's AST and need to be emitted into the
@@ -116,18 +168,33 @@ function validateCompileOptions(options: CompileOptions): void {
  * the chunk dep graph baked into each archive at library compile
  * time.
  *
- * Returns a `Map<libraryName, Set<chunkName>>` describing the
- * reachable subset of each archive. Archives whose entry is empty
- * (or absent) contribute nothing to the user's output.
+ * Every chunk the unit uses has its requirements checked first (see
+ * `library-requirements.ts`): one the build cannot satisfy is an error
+ * naming the POU, and is not emitted. A chunk whose name only matches
+ * another kind of symbol is skipped silently, as are unsatisfiable chunks
+ * in test builds and `wholeLibraries`, which are reachable except for them.
+ *
+ * Returns the reachable subset of each archive. Archives whose entry is
+ * empty (or absent) contribute nothing to the user's output.
  *
  * Test builds bypass the shake: every chunk of every archive is
  * declared reachable so the test harness sees the full symbol set
- * regardless of what the source AST happens to reference.
+ * regardless of what the source AST happens to reference. Libraries named
+ * in `wholeLibraries` are reachable whole, with what their chunks depend on.
+ * With `instancePaths` in external mode, the host-owned programs, configurations
+ * and non-CONSTANT top-level globals, which are not emitted, reach nothing.
+ *
+ * The reachable set is seeded from the names the user AST references, with how and where each is first referenced.
  */
 function addLibraryQualifiedName(
   name: string,
-  referencedNames: Set<string>,
-  symbolByNamespace: Map<string, { library: string; chunk: string }>,
+  kind: ReferenceKind,
+  node: ASTNode,
+  reference: (name: string, kind: ReferenceKind, node: ASTNode) => void,
+  symbolByNamespace: Map<
+    string,
+    { library: string; chunk: string; kind: LibraryChunk["kind"] }
+  >,
 ): boolean {
   const dot = name.indexOf(".");
   if (dot <= 0 || name.includes("::")) return false;
@@ -135,7 +202,7 @@ function addLibraryQualifiedName(
     .slice(dot + 1)
     .toUpperCase()}`;
   if (!symbolByNamespace.has(key)) return false;
-  referencedNames.add(key);
+  reference(key, kind, node);
   return true;
 }
 
@@ -143,30 +210,62 @@ function collectUsedSymbols(
   ast: CompilationUnit,
   archives: StlibArchive[],
   includeEverything: boolean,
-): Map<string, Set<string>> {
+  wholeLibraries: ReadonlySet<string> = new Set(),
+  instancePaths: InstancePathOptions = {},
+  providedHeaders?: readonly HeaderRequirement[],
+): UsedSymbols {
+  const requirementIndex = new RequirementIndex(archives);
+  const unmetCache = new Map<string, UnmetRequirement[]>();
+  const unmetOf = (library: string, chunk: string): UnmetRequirement[] => {
+    const key = `${library}:${chunk}`;
+    const cached = unmetCache.get(key);
+    if (cached) return cached;
+    const unmet = findUnmetRequirements(
+      requirementIndex.resolve(library, chunk).requirements,
+      {
+        libraries: archives,
+        ...(providedHeaders !== undefined ? { providedHeaders } : {}),
+      },
+    );
+    unmetCache.set(key, unmet);
+    return unmet;
+  };
+  const result = (
+    byLibrary: Map<string, Set<string>>,
+    errors: CompileError[],
+  ): UsedSymbols => ({
+    byLibrary,
+    errors,
+    chunkHeaders: headersOfChunks(byLibrary, archives),
+  });
+
   // When asked to include everything (test builds), short-circuit.
   if (includeEverything) {
     const all = new Map<string, Set<string>>();
     for (const archive of archives) {
       const chunkNames = new Set<string>();
       for (const chunk of archive.chunks ?? []) {
+        if (unmetOf(archive.manifest.name, chunk.name).length > 0) continue;
         chunkNames.add(chunk.name);
       }
       all.set(archive.manifest.name, chunkNames);
     }
-    return all;
+    return result(all, []);
   }
 
   // Build symbol→{library, chunk} index across every archive.  Names
   // are uppercased to match how chunks are keyed (the codegen
   // normalises every emitted identifier to uppercase before sealing
   // chunk boundaries).
-  const symbolIndex = new Map<string, { library: string; chunk: string }>();
+  const symbolIndex = new Map<
+    string,
+    { library: string; chunk: string; kind: LibraryChunk["kind"] }
+  >();
   // `NS::NAME` must hit the library whose namespace is NS, not whichever
   // archive registered the bare chunk name last.
   const symbolByNamespace = new Map<
     string,
-    { library: string; chunk: string }
+    { library: string; chunk: string; kind: LibraryChunk["kind"] }
   >();
   // Per-library chunk-name lookup so the dep BFS can resolve chunks
   // it already named when the consumer didn't reference them directly.
@@ -177,24 +276,54 @@ function collectUsedSymbols(
     const ns = archive.manifest.namespace.toUpperCase();
     for (const chunk of archive.chunks ?? []) {
       const entry = { library: libName, chunk: chunk.name };
-      symbolIndex.set(chunk.name.toUpperCase(), entry);
-      symbolByNamespace.set(`${ns}::${chunk.name.toUpperCase()}`, entry);
+      const indexedEntry = { ...entry, kind: chunk.kind };
+      symbolIndex.set(chunk.name.toUpperCase(), indexedEntry);
+      symbolByNamespace.set(`${ns}::${chunk.name.toUpperCase()}`, indexedEntry);
       chunkByKey.set(`${libName}:${chunk.name}`, entry);
     }
   }
 
-  // Seed the reachable set from names the user AST references.
-  const referencedNames = new Set<string>();
+  const referencedNames = new Map<
+    string,
+    { kinds: Set<ReferenceKind>; span: SourceSpan | undefined }
+  >();
+  const reference = (
+    name: string,
+    kind: ReferenceKind,
+    node: ASTNode,
+  ): void => {
+    const key = name.toUpperCase();
+    const entry = referencedNames.get(key);
+    if (entry) {
+      entry.kinds.add(kind);
+      return;
+    }
+    referencedNames.set(key, {
+      kinds: new Set([kind]),
+      span: node.sourceSpan,
+    });
+  };
   const ownInterfaces = ast.interfaces.filter((i) => i.library === undefined);
-  const ownUnit: CompilationUnit = { ...ast, interfaces: ownInterfaces };
+  const emitted = (node: ASTNode): boolean => !isHostOwned(node, instancePaths);
+  const ownUnit: CompilationUnit = {
+    ...ast,
+    interfaces: ownInterfaces,
+    programs: ast.programs.filter(emitted),
+    configurations: ast.configurations.filter(emitted),
+    globalVarBlocks: ast.globalVarBlocks.filter(
+      (block) => block.isConstant || emitted(block),
+    ),
+  };
   walkAST(ownUnit, (node: ASTNode): void => {
     switch (node.kind) {
       case "FunctionCallExpression": {
         const fc = node as FunctionCallExpression;
-        referencedNames.add(fc.functionName.toUpperCase());
+        reference(fc.functionName, "call", node);
         addLibraryQualifiedName(
           fc.functionName,
-          referencedNames,
+          "call",
+          node,
+          reference,
           symbolByNamespace,
         );
         break;
@@ -205,41 +334,51 @@ function collectUsedSymbols(
         // `NS.Name` is rewritten to `NS::Name` before this walk;
         // that whole token selects the chunk via symbolByNamespace.
         const ve = node as unknown as { name: string };
-        referencedNames.add(ve.name.toUpperCase());
+        reference(ve.name, "variable", node);
         break;
       }
       case "TypeReference": {
         const tr = node as TypeReference;
-        referencedNames.add(tr.name.toUpperCase());
+        reference(tr.name, "type", node);
         const typeDot = tr.name.indexOf(".");
         if (typeDot > 0) {
           const bare = tr.name.slice(typeDot + 1);
           const added = addLibraryQualifiedName(
             tr.name,
-            referencedNames,
+            "type",
+            node,
+            reference,
             symbolByNamespace,
           );
-          if (!added) referencedNames.add(bare.toUpperCase());
+          if (!added) reference(bare, "type", node);
         }
         if (tr.elementTypeName) {
-          referencedNames.add(tr.elementTypeName.toUpperCase());
+          reference(tr.elementTypeName, "type", node);
         }
         break;
       }
       case "FunctionBlockDeclaration": {
         const fbd = node as FunctionBlockDeclaration;
         if (fbd.extends) {
-          referencedNames.add(fbd.extends.toUpperCase());
+          reference(fbd.extends, "type", node);
           addLibraryQualifiedName(
             fbd.extends,
-            referencedNames,
+            "type",
+            node,
+            reference,
             symbolByNamespace,
           );
         }
         if (fbd.implements) {
           for (const iface of fbd.implements) {
-            referencedNames.add(iface.toUpperCase());
-            addLibraryQualifiedName(iface, referencedNames, symbolByNamespace);
+            reference(iface, "type", node);
+            addLibraryQualifiedName(
+              iface,
+              "type",
+              node,
+              reference,
+              symbolByNamespace,
+            );
           }
         }
         break;
@@ -248,8 +387,14 @@ function collectUsedSymbols(
         const id = node as InterfaceDeclaration;
         if (id.extends) {
           for (const base of id.extends) {
-            referencedNames.add(base.toUpperCase());
-            addLibraryQualifiedName(base, referencedNames, symbolByNamespace);
+            reference(base, "type", node);
+            addLibraryQualifiedName(
+              base,
+              "type",
+              node,
+              reference,
+              symbolByNamespace,
+            );
           }
         }
         break;
@@ -260,17 +405,46 @@ function collectUsedSymbols(
   // BFS through the chunk dep graph.
   const reachable = new Set<string>(); // keys: "<library>:<chunk>"
   const queue: Array<{ library: string; chunk: string }> = [];
+  const errors: CompileError[] = [];
 
-  for (const name of referencedNames) {
+  const seed = (entry: { library: string; chunk: string }): void => {
+    const key = `${entry.library}:${entry.chunk}`;
+    if (!reachable.has(key)) {
+      reachable.add(key);
+      queue.push(entry);
+    }
+  };
+  for (const [name, ref] of referencedNames) {
     const entry = name.includes("::")
       ? symbolByNamespace.get(name)
       : symbolIndex.get(name);
-    if (entry) {
-      const key = `${entry.library}:${entry.chunk}`;
-      if (!reachable.has(key)) {
-        reachable.add(key);
-        queue.push(entry);
-      }
+    if (!entry) continue;
+    const unmet = unmetOf(entry.library, entry.chunk);
+    if (unmet.length === 0) {
+      seed(entry);
+      continue;
+    }
+    if (!referencesChunk(ref.kinds, entry.kind)) continue;
+    for (const u of unmet) {
+      errors.push({
+        message: formatUnmetRequirement(
+          { name: entry.chunk, library: entry.library },
+          u,
+        ),
+        line: ref.span?.startLine ?? 0,
+        column: ref.span?.startCol ?? 0,
+        severity: "error",
+        ...(ref.span?.file !== undefined && ref.span.file !== ""
+          ? { file: ref.span.file }
+          : {}),
+      });
+    }
+  }
+  for (const archive of archives) {
+    if (!wholeLibraries.has(archive.manifest.name)) continue;
+    for (const chunk of archive.chunks ?? []) {
+      if (unmetOf(archive.manifest.name, chunk.name).length > 0) continue;
+      seed({ library: archive.manifest.name, chunk: chunk.name });
     }
   }
 
@@ -320,7 +494,26 @@ function collectUsedSymbols(
     set.add(name);
   }
 
-  return byLibrary;
+  return result(byLibrary, errors);
+}
+
+/** Headers the reachable chunks need (see `chunkHeaders`), in archive and chunk order. */
+function headersOfChunks(
+  byLibrary: ReadonlyMap<string, ReadonlySet<string>>,
+  archives: readonly StlibArchive[],
+): string[] {
+  const headers: string[] = [];
+  for (const archive of archives) {
+    const names = byLibrary.get(archive.manifest.name);
+    if (!names || names.size === 0) continue;
+    for (const chunk of archive.chunks ?? []) {
+      if (!names.has(chunk.name)) continue;
+      for (const header of chunkHeaders(archive, chunk)) {
+        if (!headers.includes(header.name)) headers.push(header.name);
+      }
+    }
+  }
+  return headers;
 }
 
 // ---------------------------------------------------------------------------
@@ -378,6 +571,8 @@ interface PipelineResult {
   warnings: CompileError[];
   allArchives: StlibArchive[];
   mergedOptions: CompileOptions;
+  /** Paths reached from `instance_paths` POUs, set once semantic analysis ran. */
+  instancePaths?: InstancePathEntry[];
 }
 
 /**
@@ -387,6 +582,8 @@ interface PipelineResult {
  * @param continueOnError - When true (analyze mode), wraps each phase in
  *   try/catch and never aborts early so partial results are returned.
  *   When false (compile mode), aborts at each phase boundary on errors.
+ *
+ * Type defaults are applied again after inline types are lowered, so an inline subrange starts at its lower limit.
  */
 function runPipeline(
   source: string,
@@ -400,6 +597,7 @@ function runPipeline(
   let ast: CompilationUnit | undefined;
   let projectModel: import("./project-model.js").ProjectModel | undefined;
   let symbolTables: SymbolTables | undefined;
+  let instancePaths: InstancePathEntry[] | undefined;
   const allArchives: StlibArchive[] = [];
 
   // Phase 0: IL→ST transpilation (if source contains IL bodies)
@@ -625,6 +823,7 @@ function runPipeline(
 
     ast = mergeCompilationUnits(units);
     const loweringErrors = lowerInlineTypes(ast);
+    applyTypeDefaults(ast);
     errors.push(...loweringErrors);
     if (!continueOnError && loweringErrors.length > 0) {
       return {
@@ -693,6 +892,8 @@ function runPipeline(
         message: err.message,
         line: err.line ?? 0,
         column: err.column ?? 0,
+        ...(err.endLine ? { endLine: err.endLine } : {}),
+        ...(err.endColumn ? { endColumn: err.endColumn } : {}),
         severity: "error",
         ...(err.file ? { file: err.file } : {}),
       });
@@ -702,6 +903,8 @@ function runPipeline(
         message: warn.message,
         line: warn.line ?? 0,
         column: warn.column ?? 0,
+        ...(warn.endLine ? { endLine: warn.endLine } : {}),
+        ...(warn.endColumn ? { endColumn: warn.endColumn } : {}),
         severity: "warning",
         ...(warn.file ? { file: warn.file } : {}),
       });
@@ -866,13 +1069,24 @@ function runPipeline(
 
   try {
     const analyzer = new SemanticAnalyzer();
-    const semanticResult = analyzer.analyze(ast, semanticSymbolTables);
+    const semanticResult = analyzer.analyze(ast, semanticSymbolTables, {
+      externalInstancePaths: mergedOptions.externalInstancePaths === true,
+      ...(mergedOptions.externalSources !== undefined
+        ? { externalSources: mergedOptions.externalSources }
+        : {}),
+      ...(mergedOptions.plainTopLevelGlobals === true
+        ? { plainTopLevelGlobals: true }
+        : {}),
+    });
     symbolTables = semanticResult.symbolTables;
+    instancePaths = semanticResult.instancePaths;
     for (const err of semanticResult.errors) {
       errors.push({
         message: err.message,
         line: err.line ?? 0,
         column: err.column ?? 0,
+        ...(err.endLine ? { endLine: err.endLine } : {}),
+        ...(err.endColumn ? { endColumn: err.endColumn } : {}),
         severity: "error",
         ...(err.file ? { file: err.file } : {}),
       });
@@ -882,6 +1096,8 @@ function runPipeline(
         message: warn.message,
         line: warn.line ?? 0,
         column: warn.column ?? 0,
+        ...(warn.endLine ? { endLine: warn.endLine } : {}),
+        ...(warn.endColumn ? { endColumn: warn.endColumn } : {}),
         severity: "warning",
         ...(warn.file ? { file: warn.file } : {}),
       });
@@ -916,6 +1132,7 @@ function runPipeline(
     warnings,
     allArchives,
     mergedOptions,
+    ...(instancePaths !== undefined ? { instancePaths } : {}),
   };
 }
 
@@ -945,6 +1162,8 @@ function runPipeline(
  * console.log(result.cppCode);
  * console.log(result.lineMap);
  * ```
+ *
+ * The #include list holds the headers of a library without chunks, whose code is in its headers, and those the used chunks need.
  */
 export function compile(
   source: string,
@@ -972,26 +1191,49 @@ export function compile(
   // codegen for emission. Test builds bypass the shake — the test
   // harness may reference symbols not present in the source AST.
   const isTestBuild = pipeline.mergedOptions.isTestBuild ?? false;
-  const reachableByArchive = collectUsedSymbols(
+  const used = collectUsedSymbols(
     pipeline.ast,
     pipeline.allArchives,
     isTestBuild,
+    new Set(pipeline.mergedOptions.wholeLibraries ?? []),
+    {
+      external: pipeline.mergedOptions.externalInstancePaths === true,
+      ...(pipeline.mergedOptions.externalSources !== undefined
+        ? { externalSources: pipeline.mergedOptions.externalSources }
+        : {}),
+    },
+    pipeline.mergedOptions.providedHeaders,
   );
+  if (used.errors.length > 0) {
+    annotateErrorsWithPouContext(used.errors, pipeline.ast);
+    return {
+      success: false,
+      cppFiles: [],
+      cppCode: "",
+      headerCode: "",
+      lineMap: new Map(),
+      headerLineMap: new Map(),
+      errors: used.errors,
+      warnings: pipeline.warnings,
+    };
+  }
+  const reachableByArchive = used.byLibrary;
 
-  // Collect library headers for #include directives: those of a library whose code the unit uses, and those of a
-  // library without chunks, whose code is in the headers themselves.
   const libraryHeaders: string[] = [];
   for (const archive of pipeline.allArchives) {
-    const used =
-      (archive.chunks ?? []).length === 0 ||
-      (reachableByArchive.get(archive.manifest.name)?.size ?? 0) > 0;
-    if (!used) continue;
+    if ((archive.chunks ?? []).length > 0) continue;
     for (const header of archive.manifest.headers) {
       if (!libraryHeaders.includes(header)) {
         libraryHeaders.push(header);
       }
     }
   }
+  for (const header of used.chunkHeaders) {
+    if (!libraryHeaders.includes(header)) libraryHeaders.push(header);
+  }
+
+  const externalInstancePaths =
+    pipeline.mergedOptions.externalInstancePaths === true;
 
   // Pass semantic symbol tables to codegen so it can use type info from semantic analysis
   const codegen = new CodeGenerator(pipeline.symbolTables, {
@@ -1009,10 +1251,18 @@ export function compile(
     ...(pipeline.mergedOptions.separateLibraryFiles === true
       ? { separateLibraryFiles: true }
       : {}),
+    ...(externalInstancePaths ? { externalInstancePaths: true } : {}),
+    ...(externalInstancePaths &&
+    pipeline.mergedOptions.externalSources !== undefined
+      ? { externalSources: pipeline.mergedOptions.externalSources }
+      : {}),
     ...(pipeline.mergedOptions.emitChunkMarkers
       ? { emitChunkMarkers: true }
       : {}),
     emitDebugProbes: pipeline.mergedOptions.emitDebugProbes === true,
+    ...(pipeline.mergedOptions.plainTopLevelGlobals === true
+      ? { plainTopLevelGlobals: true }
+      : {}),
   });
   codegen.setProjectModel(pipeline.projectModel!);
 
@@ -1072,7 +1322,11 @@ export function compile(
   let debugTableCpp: string | undefined;
   let onlineChangeCpp: string | undefined;
   let debugMap: DebugMapV2 | undefined;
-  if (pipeline.projectModel && pipeline.symbolTables) {
+  if (
+    pipeline.projectModel &&
+    pipeline.symbolTables &&
+    !externalInstancePaths
+  ) {
     const dbg = generateDebugTable(
       pipeline.ast,
       pipeline.projectModel,
@@ -1187,6 +1441,9 @@ export function compile(
       : {}),
     ...(debugTableCpp !== undefined ? { debugTableCpp } : {}),
     ...(onlineChangeCpp !== undefined ? { onlineChangeCpp } : {}),
+    ...(externalInstancePaths && pipeline.instancePaths !== undefined
+      ? { instancePaths: pipeline.instancePaths }
+      : {}),
     ...(debugMap !== undefined ? { debugMap } : {}),
   };
 }
@@ -1345,6 +1602,7 @@ export type {
   Statement,
   Expression,
   VariableExpression,
+  InstancePathRef,
   FunctionCallExpression,
   MethodCallExpression,
   LiteralExpression,
@@ -1414,6 +1672,18 @@ export type {
 // Re-export project model
 export type { ProjectModel } from "./project-model.js";
 
+// Re-export instance paths
+export {
+  INSTANCE_PATHS_ATTRIBUTE,
+  InstancePathIndex,
+  hasInstancePathsAttribute,
+} from "./semantic/instance-paths.js";
+export type {
+  InstancePathEntry,
+  InstanceLocation,
+  DeclaredVariable,
+} from "./semantic/instance-paths.js";
+
 // Re-export AST utilities
 export {
   walkAST,
@@ -1448,6 +1718,10 @@ export type {
   LibraryTypeEntry,
   LibraryInterfaceEntry,
   LibraryPropertyAccess,
+  LibraryChunk,
+  LibraryDependency,
+  LibraryRequirement,
+  HeaderRequirement,
 } from "./library/library-manifest.js";
 export {
   LIBRARY_CHUNK_KIND_INTERFACE,
@@ -1455,6 +1729,25 @@ export {
   LIBRARY_PROPERTY_ACCESS_READWRITE,
   LIBRARY_PROPERTY_ACCESS_WRITEONLY,
 } from "./library/library-manifest.js";
+export {
+  HEADERS_ATTRIBUTE,
+  RequirementIndex,
+  chunkHeaders,
+  describeLibraryVersionRange,
+  findUnmetRequirements,
+  formatUnmetRequirement,
+  functionBlockLineage,
+  getLibraryDependencies,
+  headerVersionSatisfies,
+  libraryVersionSatisfies,
+  resolvePouRequirements,
+} from "./library/library-requirements.js";
+export type {
+  BuildEnvironment,
+  PouRequirements,
+  ResolvedRequirement,
+  UnmetRequirement,
+} from "./library/library-requirements.js";
 
 // Re-export CODESYS import
 export {

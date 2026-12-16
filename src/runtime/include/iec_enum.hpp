@@ -14,7 +14,7 @@
 
 #include <cstdint>
 #ifndef __AVR__
-#include <ostream>
+#include <iosfwd>
 #endif
 #include <type_traits>
 #include "iec_var.hpp"
@@ -131,7 +131,7 @@ public:
     
     // Get current value (returns forced value if forced)
     value_type get() const noexcept {
-        return forced_ ? forced_value_ : value_;
+        return STRUCPP_FORCED(forced_) ? forced_value_ : value_;
     }
     
     // Set value (ignored if forced)

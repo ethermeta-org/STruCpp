@@ -15,7 +15,6 @@
 
 #include <cstdint>
 #include <cstring>
-#include <algorithm>
 #include "iec_types.hpp"
 
 namespace strucpp {
@@ -383,19 +382,19 @@ public:
      * unforced; assignment routes through set() so the destination keeps its
      * own forcing state. */
     IECWStringVar(const IECWStringVar& other) noexcept
-        : value_{other.forced_ ? other.forced_value_ : other.value_},
+        : value_{STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_},
           forced_{false},
           forced_value_{} {}
     IECWStringVar(IECWStringVar&& other) noexcept
-        : value_{other.forced_ ? other.forced_value_ : other.value_},
+        : value_{STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_},
           forced_{false},
           forced_value_{} {}
     IECWStringVar& operator=(const IECWStringVar& other) noexcept {
-        set(other.forced_ ? other.forced_value_ : other.value_);
+        set(STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_);
         return *this;
     }
     IECWStringVar& operator=(IECWStringVar&& other) noexcept {
-        set(other.forced_ ? other.forced_value_ : other.value_);
+        set(STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_);
         return *this;
     }
 
@@ -407,7 +406,7 @@ public:
     }
 
     value_type get() const noexcept {
-        return forced_ ? forced_value_ : value_;
+        return STRUCPP_FORCED(forced_) ? forced_value_ : value_;
     }
 
     void set(const value_type& v) noexcept {
@@ -465,13 +464,13 @@ public:
     // every cross-class compare path, and adding member operators
     // would risk overload ambiguity at ST call sites).
     constexpr size_t length() const noexcept {
-        return (forced_ ? forced_value_ : value_).length();
+        return (STRUCPP_FORCED(forced_) ? forced_value_ : value_).length();
     }
     const char16_t* c_str() const noexcept {
-        return (forced_ ? forced_value_ : value_).c_str();
+        return (STRUCPP_FORCED(forced_) ? forced_value_ : value_).c_str();
     }
     char16_t operator[](size_t index) const noexcept {
-        return (forced_ ? forced_value_ : value_)[index];
+        return (STRUCPP_FORCED(forced_) ? forced_value_ : value_)[index];
     }
 
 private:
@@ -487,8 +486,8 @@ using WSTRING_VAR = IECWStringVar<254>;
 using IEC_WSTRING = IECWStringVar<254>;
 
 template<size_t MaxLen>
-inline size_t WLEN(const IECWString<MaxLen>& s) noexcept {
-    return s.length();
+inline INT_t WLEN(const IECWString<MaxLen>& s) noexcept {
+    return static_cast<INT_t>(s.length());
 }
 
 template<size_t MaxLen>
@@ -542,9 +541,9 @@ inline IECWString<MaxLen> WREPLACE(const IECWString<MaxLen>& s1, const IECWStrin
 }
 
 template<size_t MaxLen1, size_t MaxLen2>
-inline size_t WFIND(const IECWString<MaxLen1>& s1, const IECWString<MaxLen2>& s2) noexcept {
+inline INT_t WFIND(const IECWString<MaxLen1>& s1, const IECWString<MaxLen2>& s2) noexcept {
     size_t pos = s1.find(s2);
-    return pos == IECWString<MaxLen1>::npos ? 0 : pos + 1;
+    return pos == IECWString<MaxLen1>::npos ? INT_t{0} : static_cast<INT_t>(pos + 1);
 }
 
 template<size_t MaxLen1, size_t MaxLen2>

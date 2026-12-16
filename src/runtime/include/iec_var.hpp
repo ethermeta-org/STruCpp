@@ -291,7 +291,7 @@ public:
      * Returns the forced value if forcing is active, otherwise the normal value.
      */
     T get() const noexcept {
-        return forced_ ? forced_value_ : value_;
+        return STRUCPP_FORCED(forced_) ? forced_value_ : value_;
     }
 
     /**
@@ -300,7 +300,7 @@ public:
      * value; readers that must observe the force use get() or read_ptr().
      */
     void set(T v) noexcept {
-        if (!forced_) {
+        if (!STRUCPP_FORCED(forced_)) {
             value_ = v;
         }
     }
@@ -325,7 +325,7 @@ public:
      */
     T atomic_get() const noexcept {
 #if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
-        if (detail::atomic_load_bool(forced_)) {
+        if (STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
             return detail::atomic_load_scalar(forced_value_);
         }
         return detail::atomic_load_scalar(value_);
@@ -336,7 +336,7 @@ public:
 
     void atomic_set(T v) noexcept {
 #if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
-        if (!detail::atomic_load_bool(forced_)) {
+        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
             detail::atomic_store_scalar(value_, v);
         }
 #else
@@ -431,7 +431,7 @@ public:
      * needs to serve a value without copying it. Mirrors IECStringVar::c_str(),
      * which resolves the force the same way.
      */
-    const T* read_ptr() const noexcept { return is_forced() ? &forced_value_ : &value_; }
+    const T* read_ptr() const noexcept { return STRUCPP_FORCED(is_forced()) ? &forced_value_ : &value_; }
 
     // =========================================================================
     // Implicit Conversions

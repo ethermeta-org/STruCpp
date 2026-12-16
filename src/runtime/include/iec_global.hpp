@@ -13,10 +13,12 @@
  * @file iec_global.hpp
  * @brief Lock-free shared-global wrapper for VAR_GLOBAL / VAR_EXTERNAL.
  *
- * A CONFIGURATION `VAR_GLOBAL` is emitted as a `GlobalVar<V>` singleton wrapping
- * the canonical storage (`value`, the real IEC type, e.g. `IEC_BOOL` or a
- * function-block / struct type). A PROGRAM's `VAR_EXTERNAL` reference is emitted
- * as a plain `GlobalVar<V>*` pointing at that single canonical object.
+ * A CONFIGURATION `VAR_GLOBAL` and a non-CONSTANT top-level `VAR_GLOBAL` are
+ * each emitted as one file-scope `GlobalVar<V>` — the canonical storage
+ * (`value`, the real IEC type, e.g. `IEC_BOOL` or a function-block / struct
+ * type). A PROGRAM's `VAR_EXTERNAL` reference to a configuration global is a
+ * plain `GlobalVar<V>*` pointing at that single canonical object; other bodies
+ * reach the object itself.
  *
  *   - NON-THREADED (baremetal / single task): accesses go straight to `value`.
  *     Zero overhead.
