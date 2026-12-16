@@ -4106,8 +4106,20 @@ export class SemanticAnalyzer {
           }
         }
         break;
-      case "FunctionCallExpression":
+      case "FunctionCallExpression": {
         this.checkFunctionCallResolution(expr);
+        const fnUpper = expr.functionName.toUpperCase();
+        if (fnUpper === "ADR" || fnUpper === "REF_LINK") {
+          const target = stripEnEno(expr.arguments)[0]?.value;
+          if (target !== undefined) {
+            this.rejectAddressOfConstant(
+              target,
+              fnUpper,
+              scope,
+              expr.sourceSpan,
+            );
+          }
+        }
         // Qualified library call (MC.ClashFn) is not an instance method.
         if (expr.functionName.includes(".")) {
           const objName = expr.functionName.substring(
@@ -4157,6 +4169,7 @@ export class SemanticAnalyzer {
         }
         this.checkResultIndexes(expr.resultIndexes, scope, ctx);
         break;
+      }
       case "MethodCallExpression":
         this.checkExpressionForUndeclaredVars(expr.object, scope, ctx);
         for (const arg of expr.arguments) {
@@ -4175,6 +4188,12 @@ export class SemanticAnalyzer {
         this.checkExpressionForUndeclaredVars(expr.expression, scope, ctx);
         break;
       case "RefExpression":
+        this.rejectAddressOfConstant(
+          expr.operand,
+          "REF",
+          scope,
+          expr.sourceSpan,
+        );
         this.checkExpressionForUndeclaredVars(expr.operand, scope, ctx);
         break;
       case "DrefExpression":
@@ -4190,6 +4209,31 @@ export class SemanticAnalyzer {
           this.checkExpressionForUndeclaredVars(expr.arraySize, scope, ctx);
         }
         break;
+    }
+  }
+
+  /**
+   * Reject taking a mutable pointer/reference to a CONSTANT variable (`ADR(K)` / `REF(K)`).
+   */
+  private rejectAddressOfConstant(
+    target: Expression,
+    op: string,
+    scope: Scope,
+    span: { startLine: number; startCol: number; file?: string },
+  ): void {
+    let inner: Expression = target;
+    while (inner.kind === "ParenthesizedExpression") {
+      inner = inner.expression;
+    }
+    if (inner.kind !== "VariableExpression" || inner.isDereference) return;
+    const sym = scope.lookup(inner.name);
+    if (sym?.kind === "constant") {
+      this.addError(
+        `Cannot take address of CONSTANT '${inner.name}' with ${op}()`,
+        span.startLine,
+        span.startCol,
+        span.file,
+      );
     }
   }
 

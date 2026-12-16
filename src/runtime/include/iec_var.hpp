@@ -156,7 +156,7 @@ inline T atomic_load_impl(const T& slot, std::true_type) noexcept {
     static_assert(alignof(T) >= alignof(U), "atomic scalar alignment insufficient");
     const U bits = __atomic_load_n(reinterpret_cast<const U*>(&slot), __ATOMIC_ACQUIRE);
     T out;
-    std::memcpy(&out, &bits, sizeof(T));
+    std::memcpy(static_cast<void*>(&out), &bits, sizeof(T));
     return out;
 }
 
@@ -171,7 +171,7 @@ inline void atomic_store_impl(T& slot, T v, std::true_type) noexcept {
     static_assert(sizeof(T) == sizeof(U), "atomic scalar width mismatch");
     static_assert(alignof(T) >= alignof(U), "atomic scalar alignment insufficient");
     U bits = 0;
-    std::memcpy(&bits, &v, sizeof(T));
+    std::memcpy(&bits, static_cast<const void*>(&v), sizeof(T));
     __atomic_store_n(reinterpret_cast<U*>(&slot), bits, __ATOMIC_RELEASE);
 }
 
@@ -202,7 +202,41 @@ inline void atomic_store_bool(bool& flag, bool v) noexcept {
     __atomic_store_n(reinterpret_cast<atomic_u8_t*>(&flag),
                      static_cast<uint8_t>(v ? 1u : 0u), __ATOMIC_RELEASE);
 }
+
+template<typename T>
+inline void atomic_write_bit_impl(T& slot, unsigned bit, bool bit_val, std::true_type) noexcept {
+    if (bit >= sizeof(T) * 8u) return;
+    using U = typename atomic_uint_for<sizeof(T)>::type;
+    const U mask = static_cast<U>(U{1} << bit);
+    if (bit_val) {
+        __atomic_fetch_or(reinterpret_cast<U*>(&slot), mask, __ATOMIC_ACQ_REL);
+    } else {
+        __atomic_fetch_and(reinterpret_cast<U*>(&slot), static_cast<U>(~mask), __ATOMIC_ACQ_REL);
+    }
+}
+
+template<typename T>
+inline void atomic_write_bit_impl(T&, unsigned, bool, std::false_type) noexcept {}
+
+template<typename T>
+inline void atomic_write_bit_scalar(T& slot, unsigned bit, bool bit_val) noexcept {
+    using CanBit = std::integral_constant<bool,
+        std::is_integral<T>::value && !std::is_same<T, bool>::value && is_atomic_scalar<T>::value>;
+    atomic_write_bit_impl(slot, bit, bit_val, CanBit{});
+}
 #endif
+
+template<typename T>
+inline void plain_write_bit_impl(T& slot, unsigned bit, bool bit_val, std::true_type) noexcept {
+    if (bit >= sizeof(T) * 8u) return;
+    using U = typename std::make_unsigned<T>::type;
+    const U mask = static_cast<U>(U{1} << bit);
+    const U cur = static_cast<U>(slot);
+    slot = static_cast<T>(bit_val ? (cur | mask) : (cur & static_cast<U>(~mask)));
+}
+
+template<typename T>
+inline void plain_write_bit_impl(T&, unsigned, bool, std::false_type) noexcept {}
 
 }  // namespace detail
 
@@ -341,6 +375,21 @@ public:
         }
 #else
         set(v);
+#endif
+    }
+
+    /** Atomic single-bit update on integral globals under STRUCPP_THREADED. */
+    void atomic_write_bit(unsigned bit, bool bit_val) noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
+            detail::atomic_write_bit_scalar(value_, bit, bit_val);
+        }
+#else
+        if (!STRUCPP_FORCED(forced_)) {
+            using IsInt = std::integral_constant<bool,
+                std::is_integral<T>::value && !std::is_same<T, bool>::value>;
+            detail::plain_write_bit_impl(value_, bit, bit_val, IsInt{});
+        }
 #endif
     }
 

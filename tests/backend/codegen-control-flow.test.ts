@@ -371,7 +371,8 @@ describe("Phase 3.2: FOR Statement Code Generation", () => {
       END_PROGRAM
     `);
     expect(result.success).toBe(true);
-    expect(result.cppCode).toContain("for (I = 1; I <= 10; I++) {");
+    expect(result.cppCode).toContain("const int64_t __for_end_0 = static_cast<int64_t>(10);");
+    expect(result.cppCode).toContain("for (; __for_cur_0 <= __for_end_0; ++__for_cur_0) {");
     expect(result.cppCode).toContain("SUM = SUM + I;");
   });
 
@@ -385,7 +386,7 @@ describe("Phase 3.2: FOR Statement Code Generation", () => {
       END_PROGRAM
     `);
     expect(result.success).toBe(true);
-    expect(result.cppCode).toContain("for (I = 1; I <= 10; I += 2) {");
+    expect(result.cppCode).toContain("for (; __for_cur_0 <= __for_end_0; __for_cur_0 += 2LL) {");
   });
 
   it("should generate descending FOR loop with negative step", () => {
@@ -398,7 +399,7 @@ describe("Phase 3.2: FOR Statement Code Generation", () => {
       END_PROGRAM
     `);
     expect(result.success).toBe(true);
-    expect(result.cppCode).toContain("for (I = 10; I >= 1; I += -1) {");
+    expect(result.cppCode).toContain("for (; __for_cur_0 >= __for_end_0; __for_cur_0 += -1LL) {");
   });
 
   it("should generate FOR loop with expression bounds", () => {
@@ -411,7 +412,8 @@ describe("Phase 3.2: FOR Statement Code Generation", () => {
       END_PROGRAM
     `);
     expect(result.success).toBe(true);
-    expect(result.cppCode).toContain("for (I = 0; I <= N; I++) {");
+    expect(result.cppCode).toContain("const int64_t __for_end_0 = static_cast<int64_t>(N);");
+    expect(result.cppCode).toContain("for (; __for_cur_0 <= __for_end_0; ++__for_cur_0) {");
   });
 });
 
@@ -509,7 +511,8 @@ describe("Phase 3.2: EXIT Statement Code Generation", () => {
       END_PROGRAM
     `);
     expect(result.success).toBe(true);
-    expect(result.cppCode).toContain("for (I = 1; I <= 100; I++) {");
+    expect(result.cppCode).toContain("const int64_t __for_end_0 = static_cast<int64_t>(100);");
+    expect(result.cppCode).toContain("for (; __for_cur_0 <= __for_end_0; ++__for_cur_0) {");
     expect(result.cppCode).toContain("if (SUM > 50) {");
     expect(result.cppCode).toContain("goto __strucpp_loop_exit_0;");
     expect(result.cppCode).toContain("__strucpp_loop_exit_0: ;");
@@ -615,8 +618,8 @@ describe("Phase 3.2: Complex Control Flow", () => {
       END_PROGRAM
     `);
     expect(result.success).toBe(true);
-    expect(result.cppCode).toContain("for (I = 0; I <= 9; I++) {");
-    expect(result.cppCode).toContain("for (J = 0; J <= 9; J++) {");
+    expect(result.cppCode).toContain("const int64_t __for_end_0 = static_cast<int64_t>(9);");
+    expect(result.cppCode).toContain("const int64_t __for_end_1 = static_cast<int64_t>(9);");
     expect(result.cppCode).toContain("if (I == J) {");
     expect(result.cppCode).toContain("FOUND = true;");
     // EXIT in the inner FOR breaks only the inner loop. Inner loop's label

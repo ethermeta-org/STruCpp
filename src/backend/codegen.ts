@@ -1126,7 +1126,9 @@ export class CodeGenerator {
         this.knownStructTypes.add(`${sourceNamespace}.${t.name}`.toUpperCase());
       }
       if (t.kind === "enum") {
-        const members = new Set((t.members ?? []).map((m) => m.name.toUpperCase()));
+        const members = new Set(
+          (t.members ?? []).map((m) => m.name.toUpperCase()),
+        );
         if (!this.enumTypeMembers.has(nameUpper)) {
           this.enumTypeMembers.set(nameUpper, members);
         }
@@ -4120,7 +4122,7 @@ export class CodeGenerator {
         break;
       case "DeleteStatement":
         this.emit(
-          `${indent}strucpp::iec_delete(${this.generateExpression(stmt.pointer)});`,
+          `${indent}strucpp::iec_delete(${this.generateLvalueExpression(stmt.pointer)});`,
         );
         break;
       case "AssertCall":
@@ -4194,11 +4196,14 @@ export class CodeGenerator {
     ) {
       const targetTypeName = this.resolveAccessExprTypeName(stmt.target);
       if (targetTypeName && this.isInterfaceType(targetTypeName)) {
-        const targetCode = this.generateExpression(stmt.target);
-        const valueCode = this.generateExpression(stmt.value);
+        const targetCode = this.generateLvalueExpression(stmt.target);
         // An IEC_ITF value (variable, member, or interface-returning call)
-        // binds through its pointer. An FB instance binds directly.
+        // binds through its pointer. An FB instance binds directly by lvalue
+        // reference (unwrapping GlobalVar<FB> when the source is a shared global).
         const valueIsInterface = this.expressionYieldsInterface(stmt.value);
+        const valueCode = valueIsInterface
+          ? this.generateExpression(stmt.value)
+          : this.generateLvalueExpression(stmt.value);
         this.emit(
           `${indent}${targetCode}.bind(${valueIsInterface ? `${valueCode}.get()` : valueCode});`,
         );
@@ -4215,6 +4220,23 @@ export class CodeGenerator {
       stmt.target.kind === "VariableExpression" && !stmt.target.isDereference
         ? this.sharedGlobalPointer(stmt.target.name)
         : undefined;
+    // Scalar shared-global bit write (e.g. `g_word.3 := TRUE`): use atomic
+    // single-bit fetch_or / fetch_and instead of a lock-free RMW lambda.
+    if (
+      stmt.target.kind === "VariableExpression" &&
+      sharedTarget !== undefined &&
+      !sharedTarget.composite &&
+      stmt.target.fieldAccess.length === 1 &&
+      stmt.target.subscripts.length === 0 &&
+      /^\d+$/.test(stmt.target.fieldAccess[0]!)
+    ) {
+      const bitIdx = stmt.target.fieldAccess[0]!;
+      const value = this.generateExpression(stmt.value);
+      this.emit(
+        `${indent}${sharedTarget.ptr}->write_bit(${bitIdx}u, static_cast<bool>(${value}));`,
+      );
+      return;
+    }
     if (
       stmt.target.kind === "VariableExpression" &&
       sharedTarget !== undefined &&
@@ -4377,7 +4399,7 @@ export class CodeGenerator {
    */
   /** Direct canonical lvalue expression for a shared global (needed by ADR/REF/REF=/VAR_IN_OUT/VAR_OUTPUT). */
   private generateLvalueExpression(expr: Expression): string {
-    if (expr.kind === "VariableExpression" && !expr.isDereference) {
+    if (expr.kind === "VariableExpression") {
       const shared = this.sharedGlobalPointer(expr.name);
       if (shared !== undefined) {
         return this.renderAccessTail(
@@ -4593,35 +4615,66 @@ export class CodeGenerator {
   private generateForStatement(stmt: ForStatement, indent: string): void {
     // In function bodies, the control variable may be the function name (IEC ST return variable)
     let varName = stmt.controlVariable;
-    if (
-      this.currentFunctionName &&
-      varName.toUpperCase() === this.currentFunctionName.toUpperCase()
-    ) {
+    const isFuncReturn =
+      this.currentFunctionName !== undefined &&
+      varName.toUpperCase() === this.currentFunctionName.toUpperCase();
+    if (isFuncReturn) {
       varName = `${this.currentFunctionName}_result`;
     }
+    const sharedCtrl = isFuncReturn
+      ? undefined
+      : this.sharedGlobalPointer(stmt.controlVariable);
     const start = this.generateExpression(stmt.start);
     const end = this.generateExpression(stmt.end);
+    const id = this.tempVarCounter++;
+    const endVar = `__for_end_${id}`;
+    const curVar = `__for_cur_${id}`;
+    const innerIndent = indent + this.options.indent;
+    const bodyIndent = innerIndent + this.options.indent;
+    const assignCtrl = (valExpr: string): string =>
+      sharedCtrl !== undefined
+        ? `${sharedCtrl.ptr}->write(static_cast<decltype((${sharedCtrl.ptr}->value).get())>(${valExpr}));`
+        : `${varName} = static_cast<decltype((${varName}).get())>(${valExpr});`;
 
     const forLine = this.currentLine;
+    this.emit(`${indent}{`);
+    this.emit(
+      `${innerIndent}const int64_t ${endVar} = static_cast<int64_t>(${end});`,
+    );
+    let condExpr: string;
+    let stepUpdate: string;
     if (stmt.step) {
-      const stepExpr = this.generateExpression(stmt.step);
-      // Determine direction from step when it's a literal
       const stepVal = this.evaluateLiteralInt(stmt.step);
-      if (stepVal !== undefined && stepVal < 0) {
-        this.emit(
-          `${indent}for (${varName} = ${start}; ${varName} >= ${end}; ${varName} += ${stepExpr}) {`,
-        );
+      if (stepVal !== undefined) {
+        if (stepVal === 0) {
+          condExpr = "false";
+          stepUpdate = `${curVar} += 0`;
+        } else if (stepVal < 0) {
+          condExpr = `${curVar} >= ${endVar}`;
+          stepUpdate = `${curVar} += ${stepVal}LL`;
+        } else {
+          condExpr = `${curVar} <= ${endVar}`;
+          stepUpdate = `${curVar} += ${stepVal}LL`;
+        }
       } else {
+        const stepVar = `__for_step_${id}`;
+        const stepExpr = this.generateExpression(stmt.step);
         this.emit(
-          `${indent}for (${varName} = ${start}; ${varName} <= ${end}; ${varName} += ${stepExpr}) {`,
+          `${innerIndent}const int64_t ${stepVar} = static_cast<int64_t>(${stepExpr});`,
         );
+        condExpr = `${stepVar} > 0 ? (${curVar} <= ${endVar}) : (${stepVar} < 0 ? (${curVar} >= ${endVar}) : false)`;
+        stepUpdate = `${curVar} += ${stepVar}`;
       }
     } else {
-      // Default step is 1, ascending
-      this.emit(
-        `${indent}for (${varName} = ${start}; ${varName} <= ${end}; ${varName}++) {`,
-      );
+      condExpr = `${curVar} <= ${endVar}`;
+      stepUpdate = `++${curVar}`;
     }
+    this.emit(
+      `${innerIndent}int64_t ${curVar} = static_cast<int64_t>(${start});`,
+    );
+    this.emit(`${innerIndent}${assignCtrl(curVar)}`);
+    this.emit(`${innerIndent}for (; ${condExpr}; ${stepUpdate}) {`);
+    this.emit(`${bodyIndent}${assignCtrl(curVar)}`);
     this.recordLineMapping(stmt.sourceSpan.startLine, forLine);
 
     const exitLabel = {
@@ -4629,12 +4682,13 @@ export class CodeGenerator {
       used: false,
     };
     this.loopExitLabelStack.push(exitLabel);
-    this.generateStatements(stmt.body, indent + this.options.indent);
+    this.generateStatements(stmt.body, bodyIndent);
     this.loopExitLabelStack.pop();
     this.emitLineDirective(stmt.sourceSpan.endLine);
     const closingLine = this.currentLine;
+    this.emit(`${innerIndent}}`);
+    if (exitLabel.used) this.emit(`${innerIndent}${exitLabel.name}: ;`);
     this.emit(`${indent}}`);
-    if (exitLabel.used) this.emit(`${indent}${exitLabel.name}: ;`);
     this.recordLineMapping(stmt.sourceSpan.endLine, closingLine);
   }
 
@@ -5239,7 +5293,13 @@ export class CodeGenerator {
         if (memberMangled) {
           result = memberMangled;
         } else {
-          result = this.resolveVariableBaseName(expr.name);
+          const derefShared = expr.isDereference
+            ? this.sharedGlobalPointer(expr.name)
+            : undefined;
+          result =
+            derefShared !== undefined
+              ? `(${derefShared.ptr}->value)`
+              : this.resolveVariableBaseName(expr.name);
         }
       }
     }
@@ -7754,7 +7814,9 @@ export class CodeGenerator {
     return {
       ptr: `(&${ns}::${gvar.name})`,
       composite:
-        gvar.arrayDimensions !== undefined || !isElementaryType(gvar.typeName),
+        gvar.arrayDimensions !== undefined ||
+        (gvar.referenceKind !== undefined && gvar.referenceKind !== "none") ||
+        !isElementaryType(gvar.typeName),
       typeName: gvar.typeName,
     };
   }
@@ -8135,87 +8197,95 @@ export class CodeGenerator {
       return;
     }
 
-    // Assign VAR_INPUT and VAR_IN_OUT (named or positional). Outputs stay =>.
-    let positionalIndex = 0;
     const inoutParams = fbTypeName
       ? this.fbInoutParams.get(fbTypeName.toUpperCase())
       : undefined;
-    const inoutWriteback: Array<{ value: Expression; member: string }> = [];
-    for (const arg of filteredArgs) {
-      if (arg.isOutput) continue;
-      const param = paramName(arg);
-      if (param !== undefined) {
-        const member = this.fbParamMemberName(arg.name ?? param, fbTypeName);
-        const valueCode = this.generateExpression(arg.value);
-        const paramTypeName = this.fbParamTypeName(fbTypeName, param);
-        if (paramTypeName && this.isInterfaceType(paramTypeName)) {
-          // Interface-typed input: bind the reference (an FB instance binds
-          // directly; an IEC_ITF value goes through its pointer).
-          const valueIsInterface = this.expressionYieldsInterface(arg.value);
-          this.emit(
-            `${indent}${instanceName}.${member}.bind(${valueIsInterface ? `${valueCode}.get()` : valueCode});`,
-          );
-        } else {
-          this.emit(`${indent}${instanceName}.${member} = ${valueCode};`);
-        }
-        if (inoutParams && inoutParams.has(param)) {
-          inoutWriteback.push({ value: arg.value, member });
-        }
-      } else {
-        this.emit(
-          `${indent}// WARNING: ${arg.name === undefined ? `positional argument ${positionalIndex}` : `argument '${arg.name}'`} could not be resolved`,
-        );
-      }
-      if (arg.name === undefined) positionalIndex++;
-    }
 
-    // Call the FB/program execution body, wrapped with EN/ENO logic.
-    // Pass the FB instance's ENO field so source code can read
-    // `inst.ENO` after the invocation and see the right value.
-    this.emitEnEnoWrapper(
-      indent,
-      enExpr,
-      enoVar,
-      (bi) => {
-        this.emitPOUCallLine(instanceName, call.functionName, bi);
-      },
-      `${instanceName}.ENO`,
+    // Gate input writes, FB call, VAR_IN_OUT copy-back, and => output captures
+    // together inside EN so `EN := FALSE` leaves FB inputs and caller outputs untouched.
+    // Emit ENO right after the POU call (before copy-backs/output captures) to keep
+    // declaration-order codegen identical when EN is omitted.
+    const enoTargets = [enoVar, `${instanceName}.ENO`].filter(
+      (t): t is string => t !== null,
     );
+    const emitCallBody = (bi: string): void => {
+      let positionalIndex = 0;
+      const inoutWriteback: Array<{ value: Expression; member: string }> = [];
+      for (const arg of filteredArgs) {
+        if (arg.isOutput) continue;
+        const param = paramName(arg);
+        if (param !== undefined) {
+          const member = this.fbParamMemberName(arg.name ?? param, fbTypeName);
+          const paramTypeName = this.fbParamTypeName(fbTypeName, param);
+          if (paramTypeName && this.isInterfaceType(paramTypeName)) {
+            const valueIsInterface = this.expressionYieldsInterface(arg.value);
+            const valueCode = valueIsInterface
+              ? this.generateExpression(arg.value)
+              : this.generateLvalueExpression(arg.value);
+            this.emit(
+              `${bi}${instanceName}.${member}.bind(${valueIsInterface ? `${valueCode}.get()` : valueCode});`,
+            );
+          } else {
+            const valueCode = this.generateExpression(arg.value);
+            this.emit(`${bi}${instanceName}.${member} = ${valueCode};`);
+          }
+          if (inoutParams && inoutParams.has(param)) {
+            inoutWriteback.push({ value: arg.value, member });
+          }
+        } else {
+          this.emit(
+            `${bi}// WARNING: ${arg.name === undefined ? `positional argument ${positionalIndex}` : `argument '${arg.name}'`} could not be resolved`,
+          );
+        }
+        if (arg.name === undefined) positionalIndex++;
+      }
 
-    // Copy VAR_IN_OUT parameters back to the caller's variables. FB inout params
-    // are stored as by-value members and copied IN before the call; without this
-    // copy-OUT the callee's mutations would be discarded (true inout semantics
-    // require both directions). Mirrors the graphical-language convention of
-    // tying an inout pin on both sides. A follow-up strucpp branch replaces this
-    // copy-in/copy-out with by-reference (pointer) inout members.
-    for (const back of inoutWriteback) {
-      this.emitCaptureToLvalue(
-        back.value,
-        `${instanceName}.${back.member}`,
-        indent,
-      );
-    }
+      this.emitPOUCallLine(instanceName, call.functionName, bi);
+      for (const t of enoTargets) {
+        this.emit(`${bi}${t} = true;`);
+      }
 
-    // Capture output arguments (=> syntax), excluding ENO (already handled)
-    for (const arg of filteredArgs) {
-      if (
-        arg.name !== undefined &&
-        arg.isOutput &&
-        paramName(arg) !== undefined
-      ) {
+      for (const back of inoutWriteback) {
         this.emitCaptureToLvalue(
-          arg.value,
-          `${instanceName}.${this.fbParamMemberName(arg.name, fbTypeName)}`,
-          indent,
+          back.value,
+          `${instanceName}.${back.member}`,
+          bi,
         );
       }
+
+      for (const arg of filteredArgs) {
+        if (
+          arg.name !== undefined &&
+          arg.isOutput &&
+          paramName(arg) !== undefined
+        ) {
+          this.emitCaptureToLvalue(
+            arg.value,
+            `${instanceName}.${this.fbParamMemberName(arg.name, fbTypeName)}`,
+            bi,
+          );
+        }
+      }
+    };
+
+    if (enExpr !== null) {
+      const bodyIndent = indent + this.options.indent;
+      this.emit(`${indent}if (${enExpr}) {`);
+      emitCallBody(bodyIndent);
+      this.emit(`${indent}} else {`);
+      for (const t of enoTargets) {
+        this.emit(`${bodyIndent}${t} = false;`);
+      }
+      this.emit(`${indent}}`);
+    } else {
+      emitCallBody(indent);
     }
   }
 
   /**
-   * Call a function block instance held by a shared global as one access under that global's mutex: argument and EN
-   * values are evaluated before the lock, the inputs, the call and the copy of the outputs and VAR_IN_OUT values run
-   * inside it, and the copies are written to their targets after it is released.
+   * Call a function block instance held by a shared global: argument and EN values
+   * are evaluated before with_lock; inputs, call, and output/VAR_IN_OUT captures
+   * run only when EN is true.
    */
   private emitSharedFBInvocation(
     call: FunctionCallExpression,
@@ -8240,54 +8310,94 @@ export class CodeGenerator {
     const temp = (): string => `__gfb_${this.tempVarCounter++}`;
     const inoutParams = this.fbInoutParams.get(fbTypeName.toUpperCase());
 
-    const inputs: Array<{ member: string; temp: string }> = [];
+    const inputs: Array<{
+      member: string;
+      temp: string;
+      bindKind?: "interface" | "instance";
+    }> = [];
     const copies: Array<{ member: string; temp: string; target: Expression }> =
       [];
     this.emit(`${indent}{`);
-    for (const arg of args) {
-      const param = paramName(arg);
-      if (param === undefined) continue;
-      const member = this.fbParamMemberName(arg.name ?? param, fbTypeName);
-      if (arg.isOutput) {
-        if (arg.name === undefined) continue;
-      } else {
-        const t = temp();
-        this.emit(`${inner}auto ${t} = ${this.generateExpression(arg.value)};`);
-        inputs.push({ member, temp: t });
-        if (inoutParams?.has(param) !== true) {
-          continue;
-        }
-      }
-      const t = temp();
-      this.emit(`${inner}decltype(${fbClass}::${member}) ${t}{};`);
-      copies.push({ member, temp: t, target: arg.value });
-    }
     const enTemp = enExpr !== null ? temp() : null;
     if (enTemp !== null) this.emit(`${inner}bool ${enTemp} = ${enExpr};`);
     const enoTemp = enoVar !== null ? temp() : null;
     if (enoTemp !== null) this.emit(`${inner}bool ${enoTemp} = false;`);
 
-    for (const line of instancePrelude) this.emit(`${inner}${line}`);
-    this.emit(`${inner}${ptr}->with_lock([&](auto* __glk) {`);
-    this.emit(`${body}auto& __gfb = ${instanceTail};`);
-    for (const input of inputs) {
-      this.emit(`${body}__gfb.${input.member} = ${input.temp};`);
-    }
-    this.emitEnEnoWrapper(
-      body,
-      enTemp,
-      enoTemp,
-      (bi) => {
-        this.emitPOUCallLine("__gfb", call.functionName, bi);
-      },
-      "__gfb.ENO",
-    );
-    for (const copy of copies) {
-      this.emit(`${body}${copy.temp} = __gfb.${copy.member};`);
-    }
-    this.emit(`${inner}});`);
-    for (const copy of copies) {
-      this.emitCaptureToLvalue(copy.target, copy.temp, inner);
+    const emitSharedCall = (callIndent: string): void => {
+      const callBody = callIndent + this.options.indent;
+      for (const arg of args) {
+        const param = paramName(arg);
+        if (param === undefined) continue;
+        const member = this.fbParamMemberName(arg.name ?? param, fbTypeName);
+        if (arg.isOutput) {
+          if (arg.name === undefined) continue;
+        } else {
+          const t = temp();
+          const paramTypeName = this.fbParamTypeName(fbTypeName, param);
+          if (paramTypeName && this.isInterfaceType(paramTypeName)) {
+            if (this.expressionYieldsInterface(arg.value)) {
+              this.emit(
+                `${callIndent}auto ${t} = ${this.generateExpression(arg.value)};`,
+              );
+              inputs.push({ member, temp: t, bindKind: "interface" });
+            } else {
+              this.emit(
+                `${callIndent}auto* ${t} = &(${this.generateLvalueExpression(arg.value)});`,
+              );
+              inputs.push({ member, temp: t, bindKind: "instance" });
+            }
+          } else {
+            this.emit(
+              `${callIndent}auto ${t} = ${this.generateExpression(arg.value)};`,
+            );
+            inputs.push({ member, temp: t });
+          }
+          if (inoutParams?.has(param) !== true) {
+            continue;
+          }
+        }
+        const t = temp();
+        this.emit(`${callIndent}decltype(${fbClass}::${member}) ${t}{};`);
+        copies.push({ member, temp: t, target: arg.value });
+      }
+
+      for (const line of instancePrelude) this.emit(`${callIndent}${line}`);
+      this.emit(`${callIndent}${ptr}->with_lock([&](auto* __glk) {`);
+      this.emit(`${callBody}auto& __gfb = ${instanceTail};`);
+      for (const input of inputs) {
+        if (input.bindKind === "interface") {
+          this.emit(
+            `${callBody}__gfb.${input.member}.bind(${input.temp}.get());`,
+          );
+        } else if (input.bindKind === "instance") {
+          this.emit(`${callBody}__gfb.${input.member}.bind(${input.temp});`);
+        } else {
+          this.emit(`${callBody}__gfb.${input.member} = ${input.temp};`);
+        }
+      }
+      this.emitPOUCallLine("__gfb", call.functionName, callBody);
+      this.emit(`${callBody}__gfb.ENO = true;`);
+      if (enoTemp !== null) this.emit(`${callBody}${enoTemp} = true;`);
+      for (const copy of copies) {
+        this.emit(`${callBody}${copy.temp} = __gfb.${copy.member};`);
+      }
+      this.emit(`${callIndent}});`);
+      for (const copy of copies) {
+        this.emitCaptureToLvalue(copy.target, copy.temp, callIndent);
+      }
+    };
+
+    if (enTemp !== null) {
+      this.emit(`${inner}if (${enTemp}) {`);
+      emitSharedCall(body);
+      this.emit(`${inner}} else {`);
+      for (const line of instancePrelude) this.emit(`${body}${line}`);
+      this.emit(
+        `${body}${ptr}->with_lock([&](auto* __glk) { (${instanceTail}).ENO = false; });`,
+      );
+      this.emit(`${inner}}`);
+    } else {
+      emitSharedCall(inner);
     }
     if (enoTemp !== null) this.emit(`${inner}${enoVar} = ${enoTemp};`);
     this.emit(`${indent}}`);
@@ -9154,14 +9264,21 @@ export class CodeGenerator {
     this.currentHeaderLine++;
   }
 
+  private sanitizeLineDirectiveFileName(raw: string): string {
+    return raw
+      .replaceAll("\\", "/")
+      .replace(/[\r\n]/g, "")
+      .replaceAll('"', '\\"');
+  }
+
   /**
    * Emit a #line directive before implementation code for source-level debugging.
    */
   private emitLineDirective(stLine: number): void {
     if (this.options.lineDirectives) {
-      const fn = (
-        this.options.lineDirectiveFileName ?? this.options.fileName
-      ).replaceAll("\\", "/");
+      const fn = this.sanitizeLineDirectiveFileName(
+        this.options.lineDirectiveFileName ?? this.options.fileName,
+      );
       this.emit(`#line ${stLine} "${fn}"`);
     }
   }
@@ -9171,9 +9288,9 @@ export class CodeGenerator {
    */
   private emitHeaderLineDirective(stLine: number): void {
     if (this.options.lineDirectives) {
-      const fn = (
-        this.options.lineDirectiveFileName ?? this.options.fileName
-      ).replaceAll("\\", "/");
+      const fn = this.sanitizeLineDirectiveFileName(
+        this.options.lineDirectiveFileName ?? this.options.fileName,
+      );
       this.emitHeader(`#line ${stLine} "${fn}"`);
     }
   }

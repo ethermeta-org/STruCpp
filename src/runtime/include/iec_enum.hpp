@@ -124,10 +124,18 @@ public:
     IEC_ENUM_Var(value_type val) noexcept
         : value_{val}, forced_{false}, forced_value_{} {}
     
-    IEC_ENUM_Var(const IEC_ENUM_Var&) = default;
-    IEC_ENUM_Var(IEC_ENUM_Var&&) = default;
-    IEC_ENUM_Var& operator=(const IEC_ENUM_Var&) = default;
-    IEC_ENUM_Var& operator=(IEC_ENUM_Var&&) = default;
+    IEC_ENUM_Var(const IEC_ENUM_Var& other) noexcept
+        : value_{other.get()}, forced_{false}, forced_value_{} {}
+    IEC_ENUM_Var(IEC_ENUM_Var&& other) noexcept
+        : value_{other.get()}, forced_{false}, forced_value_{} {}
+    IEC_ENUM_Var& operator=(const IEC_ENUM_Var& other) noexcept {
+        set(other.get());
+        return *this;
+    }
+    IEC_ENUM_Var& operator=(IEC_ENUM_Var&& other) noexcept {
+        set(other.get());
+        return *this;
+    }
     
     // Get current value (returns forced value if forced)
     value_type get() const noexcept {
@@ -136,42 +144,92 @@ public:
     
     // Set value (ignored if forced)
     void set(value_type v) noexcept {
-        value_ = v;
+        if (!STRUCPP_FORCED(forced_)) {
+            value_ = v;
+        }
     }
     
     void set(EnumType v) noexcept {
-        value_ = v;
+        if (!STRUCPP_FORCED(forced_)) {
+            value_ = v;
+        }
     }
     
     // Get underlying value (ignoring forcing)
     value_type get_underlying() const noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        return detail::atomic_load_scalar(value_);
+#else
         return value_;
+#endif
+    }
+
+    // Lock-free cross-task atomic access for GlobalVar<IEC_ENUM_Var<EnumType>>
+    value_type atomic_get() const noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        if (STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
+            return detail::atomic_load_scalar(forced_value_);
+        }
+        return detail::atomic_load_scalar(value_);
+#else
+        return get();
+#endif
+    }
+
+    void atomic_set(value_type v) noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
+            detail::atomic_store_scalar(value_, v);
+        }
+#else
+        set(v);
+#endif
+    }
+
+    void atomic_set(EnumType v) noexcept {
+        atomic_set(value_type(v));
     }
     
-    // Force to a specific value
+    // Force to a specific value (store forced_value_ before releasing forced_)
     void force(value_type v) noexcept {
-        forced_ = true;
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        detail::atomic_store_scalar(forced_value_, v);
+        detail::atomic_store_bool(forced_, true);
+#else
         forced_value_ = v;
+        forced_ = true;
+#endif
     }
     
     void force(EnumType v) noexcept {
-        forced_ = true;
-        forced_value_ = v;
+        force(value_type(v));
     }
     
     // Remove forcing
     void unforce() noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        detail::atomic_store_bool(forced_, false);
+#else
         forced_ = false;
+#endif
     }
     
     // Check if forced
     bool is_forced() const noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        return detail::atomic_load_bool(forced_);
+#else
         return forced_;
+#endif
     }
     
     // Get forced value
     value_type get_forced_value() const noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        return detail::atomic_load_scalar(forced_value_);
+#else
         return forced_value_;
+#endif
     }
     
     // Implicit conversion to value_type

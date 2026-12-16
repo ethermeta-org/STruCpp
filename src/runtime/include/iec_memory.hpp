@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <cstddef>
+#include <limits>
 #include <new>
 #include "iec_ptr.hpp"
 
@@ -38,7 +39,9 @@ T* iec_new() {
  */
 template<typename T>
 T* iec_new_array(std::size_t count) {
-    if (count == 0) return nullptr;
+    if (count == 0 || sizeof(T) == 0 || count > (std::numeric_limits<std::size_t>::max() / sizeof(T))) {
+        return nullptr;
+    }
     void* mem = std::malloc(sizeof(T) * count);
     if (!mem) return nullptr;
     T* arr = static_cast<T*>(mem);

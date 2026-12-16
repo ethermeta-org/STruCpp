@@ -283,7 +283,7 @@ public:
 
     IECWString substr(size_t pos, size_t len = npos) const noexcept {
         if (pos >= length_) return IECWString();
-        if (len == npos || pos + len > length_) {
+        if (len == npos || len > length_ - pos) {
             len = length_ - pos;
         }
         return IECWString(data_ + pos, len);
@@ -291,7 +291,7 @@ public:
 
     void replace(size_t pos, size_t len, const char16_t* str) noexcept {
         if (pos >= length_) return;
-        if (pos + len > length_) len = length_ - pos;
+        if (len > length_ - pos) len = length_ - pos;
         
         size_t str_len = 0;
         if (str) {
@@ -304,8 +304,13 @@ public:
             new_len = MaxLen;
         }
         
-        if (str_len != len) {
-            for (size_t i = 0; i < length_ - pos - len; ++i) {
+        const size_t tail = length_ - pos - len;
+        if (str_len > len) {
+            for (size_t i = tail; i > 0; --i) {
+                data_[pos + str_len + i - 1] = data_[pos + len + i - 1];
+            }
+        } else if (str_len < len) {
+            for (size_t i = 0; i < tail; ++i) {
                 data_[pos + str_len + i] = data_[pos + len + i];
             }
         }
@@ -341,7 +346,7 @@ public:
 
     void erase(size_t pos, size_t len = npos) noexcept {
         if (pos >= length_) return;
-        if (len == npos || pos + len > length_) {
+        if (len == npos || len > length_ - pos) {
             len = length_ - pos;
         }
         for (size_t i = 0; i < length_ - pos - len; ++i) {
@@ -401,7 +406,7 @@ public:
     // Cross-size assignment (IEC 61131-3: WSTRING types are interoperable, truncation on overflow)
     template<size_t OtherLen>
     IECWStringVar& operator=(const IECWStringVar<OtherLen>& other) noexcept {
-        value_ = IECWString<MaxLen>(other.get().c_str());
+        set(IECWString<MaxLen>(other.get().c_str()));
         return *this;
     }
 
@@ -410,11 +415,15 @@ public:
     }
 
     void set(const value_type& v) noexcept {
-        value_ = v;
+        if (!STRUCPP_FORCED(forced_)) {
+            value_ = v;
+        }
     }
 
     void set(const char16_t* str) noexcept {
-        value_ = str;
+        if (!STRUCPP_FORCED(forced_)) {
+            value_ = str;
+        }
     }
 
     value_type get_underlying() const noexcept {
@@ -422,13 +431,13 @@ public:
     }
 
     void force(const value_type& v) noexcept {
-        forced_ = true;
         forced_value_ = v;
+        forced_ = true;
     }
 
     void force(const char16_t* str) noexcept {
-        forced_ = true;
         forced_value_ = str;
+        forced_ = true;
     }
 
     void unforce() noexcept {
@@ -491,20 +500,23 @@ inline INT_t WLEN(const IECWString<MaxLen>& s) noexcept {
 }
 
 template<size_t MaxLen>
-inline IECWString<MaxLen> WLEFT(const IECWString<MaxLen>& s, size_t len) noexcept {
-    return s.substr(0, len);
+inline IECWString<MaxLen> WLEFT(const IECWString<MaxLen>& s, int64_t len) noexcept {
+    if (len <= 0) return IECWString<MaxLen>();
+    return s.substr(0, static_cast<size_t>(len));
 }
 
 template<size_t MaxLen>
-inline IECWString<MaxLen> WRIGHT(const IECWString<MaxLen>& s, size_t len) noexcept {
-    if (len >= s.length()) return s;
-    return s.substr(s.length() - len, len);
+inline IECWString<MaxLen> WRIGHT(const IECWString<MaxLen>& s, int64_t len) noexcept {
+    if (len <= 0) return IECWString<MaxLen>();
+    const size_t n = static_cast<size_t>(len);
+    if (n >= s.length()) return s;
+    return s.substr(s.length() - n, n);
 }
 
 template<size_t MaxLen>
-inline IECWString<MaxLen> WMID(const IECWString<MaxLen>& s, size_t pos, size_t len) noexcept {
-    if (pos == 0) return IECWString<MaxLen>();
-    return s.substr(pos - 1, len);
+inline IECWString<MaxLen> WMID(const IECWString<MaxLen>& s, int64_t pos, int64_t len) noexcept {
+    if (pos <= 0 || len <= 0) return IECWString<MaxLen>();
+    return s.substr(static_cast<size_t>(pos - 1), static_cast<size_t>(len));
 }
 
 template<size_t MaxLen1, size_t MaxLen2>
@@ -517,26 +529,28 @@ WCONCAT(const IECWString<MaxLen1>& s1, const IECWString<MaxLen2>& s2) noexcept {
 }
 
 template<size_t MaxLen>
-inline IECWString<MaxLen> WINSERT(const IECWString<MaxLen>& s1, const IECWString<MaxLen>& s2, size_t pos) noexcept {
+inline IECWString<MaxLen> WINSERT(const IECWString<MaxLen>& s1, const IECWString<MaxLen>& s2, int64_t pos) noexcept {
     IECWString<MaxLen> result(s1);
-    if (pos == 0) pos = 1;
-    result.insert(pos - 1, s2.c_str());
+    const size_t p = pos <= 0 ? 0u : static_cast<size_t>(pos);
+    result.insert(p < s1.length() ? p : s1.length(), s2.c_str());
     return result;
 }
 
 template<size_t MaxLen>
-inline IECWString<MaxLen> WDELETE(const IECWString<MaxLen>& s, size_t len, size_t pos) noexcept {
+inline IECWString<MaxLen> WDELETE(const IECWString<MaxLen>& s, int64_t len, int64_t pos) noexcept {
     IECWString<MaxLen> result(s);
-    if (pos == 0) pos = 1;
-    result.erase(pos - 1, len);
+    if (len <= 0) return result;
+    const size_t p = pos <= 0 ? 1u : static_cast<size_t>(pos);
+    result.erase(p - 1, static_cast<size_t>(len));
     return result;
 }
 
 template<size_t MaxLen>
-inline IECWString<MaxLen> WREPLACE(const IECWString<MaxLen>& s1, const IECWString<MaxLen>& s2, size_t len, size_t pos) noexcept {
+inline IECWString<MaxLen> WREPLACE(const IECWString<MaxLen>& s1, const IECWString<MaxLen>& s2, int64_t len, int64_t pos) noexcept {
     IECWString<MaxLen> result(s1);
-    if (pos == 0) pos = 1;
-    result.replace(pos - 1, len, s2.c_str());
+    const size_t n = len <= 0 ? 0u : static_cast<size_t>(len);
+    const size_t p = pos <= 0 ? 1u : static_cast<size_t>(pos);
+    result.replace(p - 1, n, s2.c_str());
     return result;
 }
 

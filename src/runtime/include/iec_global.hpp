@@ -43,16 +43,36 @@
 
 #include "iec_var.hpp"
 #include <type_traits>
+#include <utility>
 
 namespace strucpp {
 
 namespace detail {
 
-template <typename V>
-struct is_iec_var : std::false_type {};
+template <typename V, typename = void>
+struct has_atomic_var_ops : std::false_type {};
 
-template <typename T>
-struct is_iec_var<IECVar<T>> : std::true_type {};
+template <typename V>
+struct has_atomic_var_ops<
+    V,
+    decltype((void)std::declval<const V&>().atomic_get())> : std::true_type {};
+
+template <typename V, typename T, typename = void>
+struct has_set_method : std::false_type {};
+
+template <typename V, typename T>
+struct has_set_method<
+    V,
+    T,
+    decltype((void)std::declval<V&>().set(std::declval<T>()))> : std::true_type {};
+
+template <typename V, typename = void>
+struct has_atomic_write_bit : std::false_type {};
+
+template <typename V>
+struct has_atomic_write_bit<
+    V,
+    decltype((void)std::declval<V&>().atomic_write_bit(0u, false))> : std::true_type {};
 
 }  // namespace detail
 
@@ -75,15 +95,20 @@ class GlobalVar {
     GlobalVar& operator=(const GlobalVar&) = delete;
 
     /** Scalar read: returns the real IEC value type (forcing-aware, lock-free
-     *  atomic for scalar IECVar<T> under STRUCPP_THREADED), deduction-friendly. */
+     *  atomic for IECVar/IEC_ENUM_Var/IECCharVar/IEC_SUBRANGE_Var under STRUCPP_THREADED). */
     V read() const {
-        return read_impl(detail::is_iec_var<V>{});
+        return read_impl(detail::has_atomic_var_ops<V>{});
     }
 
     /** Scalar write (forcing-aware, lock-free atomic under STRUCPP_THREADED). */
     template <typename T>
     void write(T v) {
-        write_impl(v, detail::is_iec_var<V>{});
+        write_impl(v, detail::has_atomic_var_ops<V>{});
+    }
+
+    /** Atomic single-bit write on integral scalar globals under STRUCPP_THREADED. */
+    void write_bit(unsigned bit, bool bit_val) {
+        write_bit_impl(bit, bit_val, detail::has_atomic_write_bit<V>{});
     }
 
     /** Lock-free direct access to the canonical for field / array-element
@@ -94,23 +119,39 @@ class GlobalVar {
     }
 
    private:
-    V read_impl(std::true_type /*is_iec_var*/) const {
+    V read_impl(std::true_type /*has_atomic_var_ops*/) const {
         return V(value.atomic_get());
     }
 
-    V read_impl(std::false_type /*is_iec_var*/) const {
+    V read_impl(std::false_type /*has_atomic_var_ops*/) const {
         return value;
     }
 
     template <typename T>
-    void write_impl(T v, std::true_type /*is_iec_var*/) {
+    void write_impl(T v, std::true_type /*has_atomic_var_ops*/) {
         value.atomic_set(v);
     }
 
     template <typename T>
-    void write_impl(T v, std::false_type /*is_iec_var*/) {
+    void write_non_atomic(T v, std::true_type /*has_set_method*/) {
         value.set(v);
     }
+
+    template <typename T>
+    void write_non_atomic(T v, std::false_type /*has_set_method*/) {
+        value = v;
+    }
+
+    template <typename T>
+    void write_impl(T v, std::false_type /*has_atomic_var_ops*/) {
+        write_non_atomic(v, detail::has_set_method<V, T>{});
+    }
+
+    void write_bit_impl(unsigned bit, bool bit_val, std::true_type /*has_atomic_write_bit*/) {
+        value.atomic_write_bit(bit, bit_val);
+    }
+
+    void write_bit_impl(unsigned, bool, std::false_type /*has_atomic_write_bit*/) {}
 };
 
 }  // namespace strucpp

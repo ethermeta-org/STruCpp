@@ -1579,11 +1579,15 @@ inline IEC_TIME TIME() {
  * and CURRENT_DT() falls back to a meaningful-but-not-wall-clock
  * value — see the function comment for the full priority order.
  */
-inline int64_t& __current_dt_ns_slot() {
-    static int64_t slot = 0;
+inline std::atomic<int64_t>& __current_dt_ns_slot() {
+    static std::atomic<int64_t> slot{0};
     return slot;
 }
-static int64_t& __CURRENT_DT_NS = __current_dt_ns_slot();
+static std::atomic<int64_t>& __CURRENT_DT_NS = __current_dt_ns_slot();
+
+inline void __set_current_dt_ns(int64_t ns) noexcept {
+    __current_dt_ns_slot().store(ns, std::memory_order_release);
+}
 
 /**
  * CURRENT_DT() — wall-clock date-and-time.
@@ -1616,14 +1620,13 @@ static int64_t& __CURRENT_DT_NS = __current_dt_ns_slot();
  * runtime needs to change to enable that path.
  */
 inline IEC_DT CURRENT_DT() {
-    if (__CURRENT_DT_NS != 0) {
-        return IEC_DT(static_cast<DT_t>(__CURRENT_DT_NS));
+    const int64_t override_ns = __current_dt_ns_slot().load(std::memory_order_acquire);
+    if (override_ns != 0) {
+        return IEC_DT(static_cast<DT_t>(override_ns));
     }
-#ifdef __AVR__
-    // No system_clock on avr-gcc. `__CURRENT_TIME_NS` advances
-    // monotonically as the runtime drives the scan cycle, giving us
-    // time-since-boot — meaningful for diffing timestamps even when
-    // no RTC is wired up.
+#if defined(__AVR__) || defined(STRUCPP_NO_WALL_CLOCK)
+    // No system_clock on avr-gcc (or wall-clock disabled on hard-RT builds).
+    // `__CURRENT_TIME_NS` advances monotonically as the runtime drives the scan cycle.
     return IEC_DT(static_cast<DT_t>(__CURRENT_TIME_NS));
 #else
 #if defined(__wasi__) || defined(__linux__)
@@ -1674,6 +1677,16 @@ inline IEC_UDINT IEC_SIZEOF(const T&) noexcept {
  * pointer arithmetic compatibility.
  */
 inline IEC_ULINT MEMCPY(IEC_ULINT dest, IEC_ULINT src, std::size_t n) {
+    if (n == 0) {
+        return dest;
+    }
+    if (dest.get() == 0 || src.get() == 0) {
+#if STRUCPP_HAS_EXCEPTIONS
+        throw std::runtime_error("MEMCPY null pointer");
+#else
+        iec_runtime_fault(IecFault::NullReference, "MEMCPY null pointer");
+#endif
+    }
     std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(dest)),
                 reinterpret_cast<const void*>(static_cast<std::uintptr_t>(src)), n);
     return dest;

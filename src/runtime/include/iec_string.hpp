@@ -281,7 +281,7 @@ public:
 
     IECString substr(size_t pos, size_t len = npos) const noexcept {
         if (pos >= length_) return IECString();
-        if (len == npos || pos + len > length_) {
+        if (len == npos || len > length_ - pos) {
             len = length_ - pos;
         }
         return IECString(data_ + pos, len);
@@ -289,7 +289,7 @@ public:
 
     void replace(size_t pos, size_t len, const char* str) noexcept {
         if (pos >= length_) return;
-        if (pos + len > length_) len = length_ - pos;
+        if (len > length_ - pos) len = length_ - pos;
         
         size_t str_len = str ? std::strlen(str) : 0;
         size_t new_len = length_ - len + str_len;
@@ -325,7 +325,7 @@ public:
 
     void erase(size_t pos, size_t len = npos) noexcept {
         if (pos >= length_) return;
-        if (len == npos || pos + len > length_) {
+        if (len == npos || len > length_ - pos) {
             len = length_ - pos;
         }
         std::memmove(data_ + pos, data_ + pos + len, length_ - pos - len);
@@ -398,21 +398,21 @@ public:
     // Cross-size assignment (IEC 61131-3: STRING types are interoperable, truncation on overflow)
     template<size_t OtherLen>
     IECStringVar& operator=(const IECStringVar<OtherLen>& other) noexcept {
-        value_ = IECString<MaxLen>(other.get().c_str());
+        set(IECString<MaxLen>(other.get().c_str()));
         return *this;
     }
 
     // Assignment from IECVar<IECString<N>> (struct field access)
     template<size_t OtherLen>
     IECStringVar& operator=(const IECVar<IECString<OtherLen>>& other) noexcept {
-        value_ = IECString<MaxLen>(static_cast<IECString<OtherLen>>(other).c_str());
+        set(IECString<MaxLen>(static_cast<IECString<OtherLen>>(other).c_str()));
         return *this;
     }
 
     // Assignment from IECString of different size
     template<size_t OtherLen, std::enable_if_t<OtherLen != MaxLen, int> = 0>
     IECStringVar& operator=(const IECString<OtherLen>& other) noexcept {
-        value_ = IECString<MaxLen>(other.c_str());
+        set(IECString<MaxLen>(other.c_str()));
         return *this;
     }
 
@@ -421,11 +421,15 @@ public:
     }
 
     void set(const value_type& v) noexcept {
-        value_ = v;
+        if (!STRUCPP_FORCED(forced_)) {
+            value_ = v;
+        }
     }
 
     void set(const char* str) noexcept {
-        value_ = str;
+        if (!STRUCPP_FORCED(forced_)) {
+            value_ = str;
+        }
     }
 
     value_type get_underlying() const noexcept {
@@ -433,13 +437,13 @@ public:
     }
 
     void force(const value_type& v) noexcept {
-        forced_ = true;
         forced_value_ = v;
+        forced_ = true;
     }
 
     void force(const char* str) noexcept {
-        forced_ = true;
         forced_value_ = str;
+        forced_ = true;
     }
 
     void unforce() noexcept {
@@ -681,20 +685,23 @@ inline INT_t LEN(const IECStringVar<MaxLen>& s) noexcept {
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> LEFT(const IECString<MaxLen>& s, size_t len) noexcept {
-    return s.substr(0, len);
+inline IECString<MaxLen> LEFT(const IECString<MaxLen>& s, int64_t len) noexcept {
+    if (len <= 0) return IECString<MaxLen>();
+    return s.substr(0, static_cast<size_t>(len));
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> RIGHT(const IECString<MaxLen>& s, size_t len) noexcept {
-    if (len >= s.length()) return s;
-    return s.substr(s.length() - len, len);
+inline IECString<MaxLen> RIGHT(const IECString<MaxLen>& s, int64_t len) noexcept {
+    if (len <= 0) return IECString<MaxLen>();
+    const size_t n = static_cast<size_t>(len);
+    if (n >= s.length()) return s;
+    return s.substr(s.length() - n, n);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> MID(const IECString<MaxLen>& s, size_t len, size_t pos) noexcept {
-    if (pos == 0) return IECString<MaxLen>();
-    return s.substr(pos - 1, len);
+inline IECString<MaxLen> MID(const IECString<MaxLen>& s, int64_t len, int64_t pos) noexcept {
+    if (len <= 0 || pos <= 0) return IECString<MaxLen>();
+    return s.substr(static_cast<size_t>(pos - 1), static_cast<size_t>(len));
 }
 
 template<size_t MaxLen1, size_t MaxLen2>
@@ -713,48 +720,51 @@ CONCAT(const IECString<MaxLen1>& s1, const IECString<MaxLen2>& s2, const Args&..
     return CONCAT(CONCAT(s1, s2), rest...);
 }
 
-/** INSERT(s1, s2, P): P is the number of characters of s1 kept before s2; 0 prepends, LEN(s1) or more appends. */
+/** INSERT(s1, s2, P): P is the number of characters of s1 kept before s2; <=0 prepends, LEN(s1) or more appends. */
 template<size_t MaxLen>
-inline IECString<MaxLen> INSERT(const IECString<MaxLen>& s1, const IECString<MaxLen>& s2, size_t pos) noexcept {
+inline IECString<MaxLen> INSERT(const IECString<MaxLen>& s1, const IECString<MaxLen>& s2, int64_t pos) noexcept {
     IECString<MaxLen> result(s1);
-    result.insert(pos < s1.length() ? pos : s1.length(), s2.c_str());
+    const size_t p = pos <= 0 ? 0u : static_cast<size_t>(pos);
+    result.insert(p < s1.length() ? p : s1.length(), s2.c_str());
     return result;
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> DELETE_STR(const IECString<MaxLen>& s, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> DELETE_STR(const IECString<MaxLen>& s, int64_t len, int64_t pos) noexcept {
     IECString<MaxLen> result(s);
-    if (pos == 0) pos = 1;
-    result.erase(pos - 1, len);
+    if (len <= 0) return result;
+    const size_t p = pos <= 0 ? 1u : static_cast<size_t>(pos);
+    result.erase(p - 1, static_cast<size_t>(len));
     return result;
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> REPLACE(const IECString<MaxLen>& s1, const IECString<MaxLen>& s2, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> REPLACE(const IECString<MaxLen>& s1, const IECString<MaxLen>& s2, int64_t len, int64_t pos) noexcept {
     IECString<MaxLen> result(s1);
-    if (pos == 0) pos = 1;
-    result.replace(pos - 1, len, s2.c_str());
+    const size_t n = len <= 0 ? 0u : static_cast<size_t>(len);
+    const size_t p = pos <= 0 ? 1u : static_cast<size_t>(pos);
+    result.replace(p - 1, n, s2.c_str());
     return result;
 }
 
 // const char* overloads for string functions (codegen may emit string literals)
 template<size_t MaxLen>
-inline IECString<MaxLen> REPLACE(const IECString<MaxLen>& s1, const char* s2, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> REPLACE(const IECString<MaxLen>& s1, const char* s2, int64_t len, int64_t pos) noexcept {
     return REPLACE(s1, IECString<MaxLen>(s2), len, pos);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> REPLACE(const IECStringVar<MaxLen>& s1, const char* s2, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> REPLACE(const IECStringVar<MaxLen>& s1, const char* s2, int64_t len, int64_t pos) noexcept {
     return REPLACE(s1.get(), IECString<MaxLen>(s2), len, pos);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> INSERT(const IECString<MaxLen>& s1, const char* s2, size_t pos) noexcept {
+inline IECString<MaxLen> INSERT(const IECString<MaxLen>& s1, const char* s2, int64_t pos) noexcept {
     return INSERT(s1, IECString<MaxLen>(s2), pos);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> INSERT(const IECStringVar<MaxLen>& s1, const char* s2, size_t pos) noexcept {
+inline IECString<MaxLen> INSERT(const IECStringVar<MaxLen>& s1, const char* s2, int64_t pos) noexcept {
     return INSERT(s1.get(), IECString<MaxLen>(s2), pos);
 }
 
@@ -780,17 +790,17 @@ inline INT_t FIND(const IECString<MaxLen1>& s1, const IECString<MaxLen2>& s2) no
 // =============================================================================
 
 template<size_t MaxLen>
-inline IECString<MaxLen> LEFT(const IECStringVar<MaxLen>& s, size_t len) noexcept {
+inline IECString<MaxLen> LEFT(const IECStringVar<MaxLen>& s, int64_t len) noexcept {
     return LEFT(s.get(), len);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> RIGHT(const IECStringVar<MaxLen>& s, size_t len) noexcept {
+inline IECString<MaxLen> RIGHT(const IECStringVar<MaxLen>& s, int64_t len) noexcept {
     return RIGHT(s.get(), len);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> MID(const IECStringVar<MaxLen>& s, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> MID(const IECStringVar<MaxLen>& s, int64_t len, int64_t pos) noexcept {
     return MID(s.get(), len, pos);
 }
 
@@ -813,37 +823,37 @@ CONCAT(const IECString<MaxLen1>& s1, const IECStringVar<MaxLen2>& s2) noexcept {
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> INSERT(const IECStringVar<MaxLen>& s1, const IECStringVar<MaxLen>& s2, size_t pos) noexcept {
+inline IECString<MaxLen> INSERT(const IECStringVar<MaxLen>& s1, const IECStringVar<MaxLen>& s2, int64_t pos) noexcept {
     return INSERT(s1.get(), s2.get(), pos);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> INSERT(const IECStringVar<MaxLen>& s1, const IECString<MaxLen>& s2, size_t pos) noexcept {
+inline IECString<MaxLen> INSERT(const IECStringVar<MaxLen>& s1, const IECString<MaxLen>& s2, int64_t pos) noexcept {
     return INSERT(s1.get(), s2, pos);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> INSERT(const IECString<MaxLen>& s1, const IECStringVar<MaxLen>& s2, size_t pos) noexcept {
+inline IECString<MaxLen> INSERT(const IECString<MaxLen>& s1, const IECStringVar<MaxLen>& s2, int64_t pos) noexcept {
     return INSERT(s1, s2.get(), pos);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> DELETE_STR(const IECStringVar<MaxLen>& s, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> DELETE_STR(const IECStringVar<MaxLen>& s, int64_t len, int64_t pos) noexcept {
     return DELETE_STR(s.get(), len, pos);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> REPLACE(const IECStringVar<MaxLen>& s1, const IECStringVar<MaxLen>& s2, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> REPLACE(const IECStringVar<MaxLen>& s1, const IECStringVar<MaxLen>& s2, int64_t len, int64_t pos) noexcept {
     return REPLACE(s1.get(), s2.get(), len, pos);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> REPLACE(const IECStringVar<MaxLen>& s1, const IECString<MaxLen>& s2, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> REPLACE(const IECStringVar<MaxLen>& s1, const IECString<MaxLen>& s2, int64_t len, int64_t pos) noexcept {
     return REPLACE(s1.get(), s2, len, pos);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> REPLACE(const IECString<MaxLen>& s1, const IECStringVar<MaxLen>& s2, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> REPLACE(const IECString<MaxLen>& s1, const IECStringVar<MaxLen>& s2, int64_t len, int64_t pos) noexcept {
     return REPLACE(s1, s2.get(), len, pos);
 }
 
@@ -873,22 +883,22 @@ inline INT_t LEN(const IECVar<IECString<MaxLen>>& s) noexcept {
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> LEFT(const IECVar<IECString<MaxLen>>& s, size_t len) noexcept {
+inline IECString<MaxLen> LEFT(const IECVar<IECString<MaxLen>>& s, int64_t len) noexcept {
     return LEFT(static_cast<IECString<MaxLen>>(s), len);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> RIGHT(const IECVar<IECString<MaxLen>>& s, size_t len) noexcept {
+inline IECString<MaxLen> RIGHT(const IECVar<IECString<MaxLen>>& s, int64_t len) noexcept {
     return RIGHT(static_cast<IECString<MaxLen>>(s), len);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> MID(const IECVar<IECString<MaxLen>>& s, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> MID(const IECVar<IECString<MaxLen>>& s, int64_t len, int64_t pos) noexcept {
     return MID(static_cast<IECString<MaxLen>>(s), len, pos);
 }
 
 template<size_t MaxLen>
-inline IECString<MaxLen> DELETE_STR(const IECVar<IECString<MaxLen>>& s, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen> DELETE_STR(const IECVar<IECString<MaxLen>>& s, int64_t len, int64_t pos) noexcept {
     return DELETE_STR(static_cast<IECString<MaxLen>>(s), len, pos);
 }
 
@@ -908,23 +918,23 @@ inline INT_t FIND(const IECStringVar<MaxLen1>& s1, const IECVar<IECString<MaxLen
 }
 
 template<size_t MaxLen1, size_t MaxLen2>
-inline IECString<MaxLen1> REPLACE(const IECVar<IECString<MaxLen1>>& s1, const IECStringVar<MaxLen2>& s2, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen1> REPLACE(const IECVar<IECString<MaxLen1>>& s1, const IECStringVar<MaxLen2>& s2, int64_t len, int64_t pos) noexcept {
     return REPLACE(static_cast<IECString<MaxLen1>>(s1), IECString<MaxLen1>(s2.get().c_str()), len, pos);
 }
 
 template<size_t MaxLen1, size_t MaxLen2>
-inline IECString<MaxLen1> INSERT(const IECVar<IECString<MaxLen1>>& s1, const IECStringVar<MaxLen2>& s2, size_t pos) noexcept {
+inline IECString<MaxLen1> INSERT(const IECVar<IECString<MaxLen1>>& s1, const IECStringVar<MaxLen2>& s2, int64_t pos) noexcept {
     return INSERT(static_cast<IECString<MaxLen1>>(s1), IECString<MaxLen1>(s2.get().c_str()), pos);
 }
 
 // Cross-size REPLACE/INSERT: arguments may have different string sizes
 template<size_t MaxLen1, size_t MaxLen2, std::enable_if_t<MaxLen1 != MaxLen2, int> = 0>
-inline IECString<MaxLen1> REPLACE(const IECStringVar<MaxLen1>& s1, const IECStringVar<MaxLen2>& s2, size_t len, size_t pos) noexcept {
+inline IECString<MaxLen1> REPLACE(const IECStringVar<MaxLen1>& s1, const IECStringVar<MaxLen2>& s2, int64_t len, int64_t pos) noexcept {
     return REPLACE(s1.get(), IECString<MaxLen1>(s2.get().c_str()), len, pos);
 }
 
 template<size_t MaxLen1, size_t MaxLen2, std::enable_if_t<MaxLen1 != MaxLen2, int> = 0>
-inline IECString<MaxLen1> INSERT(const IECStringVar<MaxLen1>& s1, const IECStringVar<MaxLen2>& s2, size_t pos) noexcept {
+inline IECString<MaxLen1> INSERT(const IECStringVar<MaxLen1>& s1, const IECStringVar<MaxLen2>& s2, int64_t pos) noexcept {
     return INSERT(s1.get(), IECString<MaxLen1>(s2.get().c_str()), pos);
 }
 
