@@ -364,19 +364,19 @@ public:
      * unforced; assignment routes through set() so the destination keeps its
      * own forcing state. */
     IECStringVar(const IECStringVar& other) noexcept
-        : value_{STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_},
+        : value_{other.get()},
           forced_{false},
           forced_value_{} {}
     IECStringVar(IECStringVar&& other) noexcept
-        : value_{STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_},
+        : value_{other.get()},
           forced_{false},
           forced_value_{} {}
     IECStringVar& operator=(const IECStringVar& other) noexcept {
-        set(STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_);
+        set(other.get());
         return *this;
     }
     IECStringVar& operator=(IECStringVar&& other) noexcept {
-        set(STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_);
+        set(other.get());
         return *this;
     }
 
@@ -417,17 +417,17 @@ public:
     }
 
     value_type get() const noexcept {
-        return STRUCPP_FORCED(forced_) ? forced_value_ : value_;
+        return STRUCPP_FORCED(detail::atomic_load_bool(forced_)) ? forced_value_ : value_;
     }
 
     void set(const value_type& v) noexcept {
-        if (!STRUCPP_FORCED(forced_)) {
+        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
             value_ = v;
         }
     }
 
     void set(const char* str) noexcept {
-        if (!STRUCPP_FORCED(forced_)) {
+        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
             value_ = str;
         }
     }
@@ -438,20 +438,20 @@ public:
 
     void force(const value_type& v) noexcept {
         forced_value_ = v;
-        forced_ = true;
+        detail::atomic_store_bool(forced_, true);
     }
 
     void force(const char* str) noexcept {
         forced_value_ = str;
-        forced_ = true;
+        detail::atomic_store_bool(forced_, true);
     }
 
     void unforce() noexcept {
-        forced_ = false;
+        detail::atomic_store_bool(forced_, false);
     }
 
     bool is_forced() const noexcept {
-        return forced_;
+        return detail::atomic_load_bool(forced_);
     }
 
     value_type get_forced_value() const noexcept {
@@ -490,14 +490,14 @@ public:
     // and converse) already handle every cross-class compare path,
     // and adding member operators would risk overload ambiguity at
     // ST call sites that previously bound to the free functions.
-    constexpr size_t length() const noexcept {
-        return (STRUCPP_FORCED(forced_) ? forced_value_ : value_).length();
+    STRUCPP_THREADED_CONSTEXPR size_t length() const noexcept {
+        return (STRUCPP_FORCED(detail::atomic_load_bool(forced_)) ? forced_value_ : value_).length();
     }
     const char* c_str() const noexcept {
-        return (STRUCPP_FORCED(forced_) ? forced_value_ : value_).c_str();
+        return (STRUCPP_FORCED(detail::atomic_load_bool(forced_)) ? forced_value_ : value_).c_str();
     }
     char operator[](size_t index) const noexcept {
-        return (STRUCPP_FORCED(forced_) ? forced_value_ : value_)[index];
+        return (STRUCPP_FORCED(detail::atomic_load_bool(forced_)) ? forced_value_ : value_)[index];
     }
 
 private:

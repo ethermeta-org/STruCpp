@@ -1676,8 +1676,8 @@ inline IEC_UDINT IEC_SIZEOF(const T&) noexcept {
  * CODESYS extension. Accepts uintptr_t addresses from ADR() for
  * pointer arithmetic compatibility.
  */
-inline IEC_ULINT MEMCPY(IEC_ULINT dest, IEC_ULINT src, std::size_t n) {
-    if (n == 0) {
+inline IEC_ULINT MEMCPY(IEC_ULINT dest, IEC_ULINT src, int64_t n) {
+    if (n <= 0) {
         return dest;
     }
     if (dest.get() == 0 || src.get() == 0) {
@@ -1688,7 +1688,8 @@ inline IEC_ULINT MEMCPY(IEC_ULINT dest, IEC_ULINT src, std::size_t n) {
 #endif
     }
     std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(dest)),
-                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(src)), n);
+                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(src)),
+                static_cast<std::size_t>(n));
     return dest;
 }
 

@@ -124,12 +124,22 @@ class GlobalVar {
     }
 
     V read_impl(std::false_type /*has_atomic_var_ops*/) const {
-        return value;
+        return detail::atomic_load_scalar(value);
     }
 
     template <typename T>
     void write_impl(T v, std::true_type /*has_atomic_var_ops*/) {
         value.atomic_set(v);
+    }
+
+    template <typename T>
+    void write_plain(T v, std::true_type /*is_arithmetic*/) {
+        detail::atomic_store_scalar(value, static_cast<V>(v));
+    }
+
+    template <typename T>
+    void write_plain(T v, std::false_type /*is_arithmetic*/) {
+        value = v;
     }
 
     template <typename T>
@@ -139,7 +149,7 @@ class GlobalVar {
 
     template <typename T>
     void write_non_atomic(T v, std::false_type /*has_set_method*/) {
-        value = v;
+        write_plain(v, std::is_arithmetic<V>{});
     }
 
     template <typename T>
@@ -151,7 +161,9 @@ class GlobalVar {
         value.atomic_write_bit(bit, bit_val);
     }
 
-    void write_bit_impl(unsigned, bool, std::false_type /*has_atomic_write_bit*/) {}
+    void write_bit_impl(unsigned bit, bool bit_val, std::false_type /*has_atomic_write_bit*/) {
+        detail::atomic_write_bit_scalar(value, bit, bit_val);
+    }
 };
 
 }  // namespace strucpp

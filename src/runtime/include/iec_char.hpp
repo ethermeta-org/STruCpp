@@ -38,80 +38,48 @@ public:
         return *this;
     }
 
-    constexpr CharType get() const noexcept {
-        return STRUCPP_FORCED(forced_) ? forced_value_ : value_;
+    STRUCPP_THREADED_CONSTEXPR CharType get() const noexcept {
+        return STRUCPP_FORCED(detail::atomic_load_bool(forced_))
+            ? detail::atomic_load_scalar(forced_value_)
+            : detail::atomic_load_scalar(value_);
     }
 
     void set(CharType v) noexcept {
-        if (!STRUCPP_FORCED(forced_)) {
-            value_ = v;
+        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
+            detail::atomic_store_scalar(value_, v);
         }
     }
 
     CharType get_underlying() const noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         return detail::atomic_load_scalar(value_);
-#else
-        return value_;
-#endif
     }
 
     CharType atomic_get() const noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
-        if (STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
-            return detail::atomic_load_scalar(forced_value_);
-        }
-        return detail::atomic_load_scalar(value_);
-#else
         return get();
-#endif
     }
 
     void atomic_set(CharType v) noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
-        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
-            detail::atomic_store_scalar(value_, v);
-        }
-#else
         set(v);
-#endif
     }
 
     void force(CharType v) noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         detail::atomic_store_scalar(forced_value_, v);
         detail::atomic_store_bool(forced_, true);
-#else
-        forced_value_ = v;
-        forced_ = true;
-#endif
     }
 
     void unforce() noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         detail::atomic_store_bool(forced_, false);
-#else
-        forced_ = false;
-#endif
     }
 
     bool is_forced() const noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         return detail::atomic_load_bool(forced_);
-#else
-        return forced_;
-#endif
     }
 
     CharType get_forced_value() const noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         return detail::atomic_load_scalar(forced_value_);
-#else
-        return forced_value_;
-#endif
     }
 
-    constexpr operator CharType() const noexcept {
+    STRUCPP_THREADED_CONSTEXPR operator CharType() const noexcept {
         return get();
     }
 
@@ -120,11 +88,11 @@ public:
         return *this;
     }
 
-    constexpr bool operator==(const IECCharVar& other) const noexcept {
+    STRUCPP_THREADED_CONSTEXPR bool operator==(const IECCharVar& other) const noexcept {
         return get() == other.get();
     }
 
-    constexpr bool operator!=(const IECCharVar& other) const noexcept {
+    STRUCPP_THREADED_CONSTEXPR bool operator!=(const IECCharVar& other) const noexcept {
         return get() != other.get();
     }
 

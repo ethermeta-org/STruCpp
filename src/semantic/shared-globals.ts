@@ -1,5 +1,5 @@
 /**
- * Which globals a unit emits as shared globals (`GlobalVar<V>`: value + mutex), and which of them hold a function
+ * Which globals a unit emits as lock-free shared globals (`GlobalVar<V>`), and which of them hold a function
  * block instance. The code generator and the lock-order check both take their answer from here.
  */
 

@@ -315,7 +315,11 @@ int main() {
     assert(ws == u"aXYZ");
     assert(WDELETE(ws, -2, 2) == u"aXYZ");
     assert(WREPLACE(ws, IECWString<32>(u"Q"), -1, 2) == u"aQXYZ");
-    assert(WMID(ws, 2, -5) == u"");
+    assert(WMID(ws, -5, 2) == u"");
+    assert(WMID(ws, 2, 2) == u"XY");
+
+    // #12: negative MEMCPY length is a safe no-op (does not wrap to size_t)
+    assert(MEMCPY(IEC_ULINT(0), IEC_ULINT(0), -4).get() == 0);
 
     // #3: iec_new_array multiplication overflow returns nullptr
     int32_t* bad = iec_new_array<int32_t>(std::numeric_limits<std::size_t>::max() / 2u);
@@ -433,5 +437,167 @@ int main() {
 }`,
     );
     expect(out).toBe("15");
+  });
+
+  it("handles LINT max/min, ULINT > INT64_MAX, CONTINUE, and ST eval order in FOR loops (#4 review)", () => {
+    const st = `
+      FUNCTION Bump : DINT
+        VAR_IN_OUT log : DINT; END_VAR
+        VAR_INPUT tag : DINT; val : DINT; END_VAR
+        log := log * 10 + tag;
+        Bump := val;
+      END_FUNCTION
+      PROGRAM main
+        VAR
+          li : LINT;
+          ul : ULINT;
+          c1, c2, c3, c4, eval_log : DINT;
+          i : DINT;
+        END_VAR
+        FOR li := 9223372036854775806 TO 9223372036854775807 DO
+          c1 := c1 + 1;
+        END_FOR;
+        FOR li := -9223372036854775807 TO -9223372036854775808 BY -1 DO
+          c2 := c2 + 1;
+        END_FOR;
+        FOR ul := 9223372036854775807 TO 9223372036854775809 DO
+          c3 := c3 + 1;
+        END_FOR;
+        FOR i := Bump(eval_log, 1, 1) TO Bump(eval_log, 2, 4) BY Bump(eval_log, 3, 1) DO
+          IF i = 2 THEN CONTINUE; END_IF;
+          c4 := c4 + i;
+        END_FOR;
+      END_PROGRAM
+      CONFIGURATION cfg
+        ${TASK}
+      END_CONFIGURATION
+    `;
+    const out = compileAndRun(
+      "for-64bit-bounds",
+      st,
+      `#include "generated.hpp"
+#include <iostream>
+int main() {
+    strucpp::Program_MAIN p;
+    p.run();
+    std::cout << p.C1.get() << "," << p.C2.get() << "," << p.C3.get()
+              << "," << p.C4.get() << "," << p.EVAL_LOG.get() << std::endl;
+    return 0;
+}`,
+    );
+    expect(out).toBe("2,2,3,8,123");
+  });
+
+  it("writes ENO => shared global, EN-wrapped shared global LHS, VAR_EXTERNAL POINTER subscript, __QUERYINTERFACE, and enum/alias atomics (#5,#6,#7,#9,#15 review)", () => {
+    const st = `
+      TYPE Mode : (ModeOff := 0, ModeOn := 1); END_TYPE
+      TYPE MyWord : WORD; END_TYPE
+      INTERFACE IAct
+        METHOD Ping : DINT
+        END_METHOD
+      END_INTERFACE
+      FUNCTION_BLOCK Impl IMPLEMENTS IAct
+        VAR_INPUT v : DINT; END_VAR
+        METHOD Ping : DINT
+          Ping := v;
+        END_METHOD
+      END_FUNCTION_BLOCK
+      FUNCTION_BLOCK Runner
+        VAR_INPUT act : IAct; END_VAR
+        VAR_OUTPUT out_v : DINT; END_VAR
+        out_v := act.Ping();
+      END_FUNCTION_BLOCK
+      FUNCTION DoubleIt : DINT
+        VAR_INPUT x : DINT; END_VAR
+        DoubleIt := x * 2;
+      END_FUNCTION
+      VAR_GLOBAL
+        g_fb : Impl;
+        g_itf : IAct;
+        g_runner : Runner;
+        g_mode : Mode;
+        g_w : MyWord;
+      END_VAR
+      PROGRAM main
+        VAR_EXTERNAL
+          g_eno : BOOL;
+          g_out : DINT;
+          g_ptr : POINTER TO DINT;
+        END_VAR
+        VAR
+          arr : ARRAY[0..3] OF DINT := [10, 20, 30, 40];
+          q_ok : BOOL;
+          ping1, ping2, elem2 : DINT;
+        END_VAR
+        g_out := DoubleIt(EN := TRUE, x := 21, ENO => g_eno);
+        g_out := DoubleIt(EN := FALSE, x := 99, ENO => g_eno);
+        g_ptr := ADR(arr[0]);
+        g_ptr[2] := 333;
+        elem2 := g_ptr[2];
+        g_fb.v := 77;
+        q_ok := __QUERYINTERFACE(g_fb, g_itf);
+        ping1 := g_itf.Ping();
+        g_runner(act := 0);
+        ping2 := g_runner.out_v;
+        g_mode := Mode.ModeOn;
+        g_w.3 := TRUE;
+      END_PROGRAM
+      CONFIGURATION cfg
+        VAR_GLOBAL
+          g_eno : BOOL := TRUE;
+          g_out : DINT := 0;
+          g_ptr : POINTER TO DINT;
+        END_VAR
+        ${TASK}
+      END_CONFIGURATION
+    `;
+    const compiled = compile(st);
+    expect(compiled.errors).toEqual([]);
+    expect(compiled.cppCode).toContain("(&strucpp::G_MODE)->write(");
+    expect(compiled.cppCode).toContain("(&strucpp::G_W)->write_bit(3u,");
+    expect(compiled.cppCode).toContain("auto* __itf_p = (");
+
+    const out = compileAndRun(
+      "review-shared-globals-e2e",
+      st,
+      `#include "generated.hpp"
+#include <iostream>
+int main() {
+    strucpp::Configuration_CFG cfg;
+    cfg.INST0.run();
+    std::cout << (strucpp::G_ENO.read().get() ? 1 : 0) << ","
+              << strucpp::G_OUT.read().get() << ","
+              << cfg.INST0.ELEM2.get() << ","
+              << (cfg.INST0.Q_OK.get() ? 1 : 0) << ","
+              << cfg.INST0.PING1.get() << ","
+              << cfg.INST0.PING2.get() << ","
+              << static_cast<int>(strucpp::G_MODE.read().get().get()) << ","
+              << strucpp::G_W.read() << std::endl;
+    return 0;
+}`,
+    );
+    expect(out).toBe("0,42,333,1,77,0,1,8");
+  });
+
+  it("rejects REF= and ADR(THIS.K) on CONSTANT symbols (#11 review)", () => {
+    const res1 = compile(`
+      PROGRAM P
+        VAR CONSTANT K : DINT := 42; END_VAR
+        VAR r : REF_TO DINT; END_VAR
+        r REF= K;
+      END_PROGRAM
+    `);
+    expect(res1.success).toBe(false);
+    expect(res1.errors.some((e) => /CONSTANT/.test(e.message))).toBe(true);
+
+    const res2 = compile(`
+      FUNCTION_BLOCK FB
+        VAR CONSTANT K : DINT := 7; END_VAR
+        VAR p : POINTER TO DINT; END_VAR
+        p := ADR(THIS.K);
+      END_FUNCTION_BLOCK
+    `);
+    expect(res2.success).toBe(false);
+    expect(res2.errors.some((e) => /CONSTANT/.test(e.message))).toBe(true);
   });
 });

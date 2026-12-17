@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include "iec_types.hpp"
+#include "iec_var.hpp"
 
 namespace strucpp {
 
@@ -387,19 +388,19 @@ public:
      * unforced; assignment routes through set() so the destination keeps its
      * own forcing state. */
     IECWStringVar(const IECWStringVar& other) noexcept
-        : value_{STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_},
+        : value_{other.get()},
           forced_{false},
           forced_value_{} {}
     IECWStringVar(IECWStringVar&& other) noexcept
-        : value_{STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_},
+        : value_{other.get()},
           forced_{false},
           forced_value_{} {}
     IECWStringVar& operator=(const IECWStringVar& other) noexcept {
-        set(STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_);
+        set(other.get());
         return *this;
     }
     IECWStringVar& operator=(IECWStringVar&& other) noexcept {
-        set(STRUCPP_FORCED(other.forced_) ? other.forced_value_ : other.value_);
+        set(other.get());
         return *this;
     }
 
@@ -411,17 +412,17 @@ public:
     }
 
     value_type get() const noexcept {
-        return STRUCPP_FORCED(forced_) ? forced_value_ : value_;
+        return STRUCPP_FORCED(detail::atomic_load_bool(forced_)) ? forced_value_ : value_;
     }
 
     void set(const value_type& v) noexcept {
-        if (!STRUCPP_FORCED(forced_)) {
+        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
             value_ = v;
         }
     }
 
     void set(const char16_t* str) noexcept {
-        if (!STRUCPP_FORCED(forced_)) {
+        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
             value_ = str;
         }
     }
@@ -432,20 +433,20 @@ public:
 
     void force(const value_type& v) noexcept {
         forced_value_ = v;
-        forced_ = true;
+        detail::atomic_store_bool(forced_, true);
     }
 
     void force(const char16_t* str) noexcept {
         forced_value_ = str;
-        forced_ = true;
+        detail::atomic_store_bool(forced_, true);
     }
 
     void unforce() noexcept {
-        forced_ = false;
+        detail::atomic_store_bool(forced_, false);
     }
 
     bool is_forced() const noexcept {
-        return forced_;
+        return detail::atomic_load_bool(forced_);
     }
 
     value_type get_forced_value() const noexcept {
@@ -472,14 +473,14 @@ public:
     // NOT proxied (free-function `==` / `!=` overloads already cover
     // every cross-class compare path, and adding member operators
     // would risk overload ambiguity at ST call sites).
-    constexpr size_t length() const noexcept {
-        return (STRUCPP_FORCED(forced_) ? forced_value_ : value_).length();
+    STRUCPP_THREADED_CONSTEXPR size_t length() const noexcept {
+        return (STRUCPP_FORCED(detail::atomic_load_bool(forced_)) ? forced_value_ : value_).length();
     }
     const char16_t* c_str() const noexcept {
-        return (STRUCPP_FORCED(forced_) ? forced_value_ : value_).c_str();
+        return (STRUCPP_FORCED(detail::atomic_load_bool(forced_)) ? forced_value_ : value_).c_str();
     }
     char16_t operator[](size_t index) const noexcept {
-        return (STRUCPP_FORCED(forced_) ? forced_value_ : value_)[index];
+        return (STRUCPP_FORCED(detail::atomic_load_bool(forced_)) ? forced_value_ : value_)[index];
     }
 
 private:
@@ -514,7 +515,7 @@ inline IECWString<MaxLen> WRIGHT(const IECWString<MaxLen>& s, int64_t len) noexc
 }
 
 template<size_t MaxLen>
-inline IECWString<MaxLen> WMID(const IECWString<MaxLen>& s, int64_t pos, int64_t len) noexcept {
+inline IECWString<MaxLen> WMID(const IECWString<MaxLen>& s, int64_t len, int64_t pos) noexcept {
     if (pos <= 0 || len <= 0) return IECWString<MaxLen>();
     return s.substr(static_cast<size_t>(pos - 1), static_cast<size_t>(len));
 }

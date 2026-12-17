@@ -103,7 +103,7 @@ template <typename T>
 inline void write_impl(void* p, const uint8_t* bytes) noexcept {
     T v;
     std::memcpy(&v, bytes, sizeof(T));
-    static_cast<IECVar<T>*>(p)->set(v);
+    static_cast<IECVar<T>*>(p)->atomic_set(v);
 }
 
 // memcpy-into-bool is technically UB for non-{0,1} byte values; normalize
@@ -111,12 +111,12 @@ inline void write_impl(void* p, const uint8_t* bytes) noexcept {
 template <>
 inline void write_impl<bool>(void* p, const uint8_t* bytes) noexcept {
     const bool v = bytes[0] != 0;
-    static_cast<IECVar<bool>*>(p)->set(v);
+    static_cast<IECVar<bool>*>(p)->atomic_set(v);
 }
 
 template <typename T>
 inline void read_impl(const void* p, uint8_t* dest) noexcept {
-    T v = static_cast<const IECVar<T>*>(p)->get();
+    T v = static_cast<const IECVar<T>*>(p)->atomic_get();
     std::memcpy(dest, &v, sizeof(T));
 }
 

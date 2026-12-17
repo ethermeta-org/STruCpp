@@ -45,9 +45,12 @@ namespace strucpp {
 template <typename T>
 class IEC_ITF {
 public:
-    IEC_ITF() : ptr_(nullptr) {}
-    IEC_ITF(const IEC_ITF&) = default;
-    IEC_ITF& operator=(const IEC_ITF&) = default;
+    IEC_ITF() noexcept : ptr_(nullptr) {}
+    IEC_ITF(const IEC_ITF& other) noexcept : ptr_(other.load_ptr()) {}
+    IEC_ITF& operator=(const IEC_ITF& other) noexcept {
+        store_ptr(other.load_ptr());
+        return *this;
+    }
     ~IEC_ITF() = default;
 
     /**
@@ -60,7 +63,7 @@ public:
               typename = typename std::enable_if<
                   std::is_convertible<U*, T*>::value &&
                   !std::is_same<typename std::decay<U>::type, IEC_ITF>::value>::type>
-    IEC_ITF(U& instance) : ptr_(&instance) {}
+    IEC_ITF(U& instance) noexcept : ptr_(&instance) {}
 
     /**
      * Bind to an instance. `U` must derive from `T` (or be `T` itself) —
@@ -71,15 +74,15 @@ public:
     template <typename U,
               typename = typename std::enable_if<
                   std::is_convertible<U*, T*>::value>::type>
-    void bind(U& instance) {
-        ptr_ = &instance;
+    void bind(U& instance) noexcept {
+        store_ptr(&instance);
     }
 
     template <typename U,
               typename = typename std::enable_if<
                   std::is_convertible<U*, T*>::value>::type>
-    void bind(U* instance) {
-        ptr_ = instance;
+    void bind(U* instance) noexcept {
+        store_ptr(instance);
     }
 
     /**
@@ -91,20 +94,20 @@ public:
     template <typename U,
               typename = typename std::enable_if<
                   std::is_base_of<T, U>::value>::type>
-    void bind(const IEC_ITF<U>& other) {
-        ptr_ = other.get();
+    void bind(const IEC_ITF<U>& other) noexcept {
+        store_ptr(other.get());
     }
 
     /** `itf := 0` unbinds. A non-zero integer is not a reference. */
     template <typename N,
               typename = typename std::enable_if<
                   std::is_integral<N>::value>::type>
-    void bind(N value) {
-        if (value == 0) ptr_ = nullptr;
+    void bind(N value) noexcept {
+        if (value == 0) store_ptr(nullptr);
     }
 
     /** `itf := NULL`. Same unbound state as `itf := 0`. */
-    void bind(std::nullptr_t) noexcept { ptr_ = nullptr; }
+    void bind(std::nullptr_t) noexcept { store_ptr(nullptr); }
 
     /**
      * Assign a related interface reference. The copy assignment stays the
@@ -115,7 +118,7 @@ public:
                   std::is_base_of<T, U>::value &&
                   !std::is_same<T, U>::value>::type>
     IEC_ITF& operator=(const IEC_ITF<U>& other) noexcept {
-        ptr_ = other.get();
+        store_ptr(other.get());
         return *this;
     }
 
@@ -123,12 +126,12 @@ public:
               typename = typename std::enable_if<
                   std::is_integral<N>::value>::type>
     IEC_ITF& operator=(N value) noexcept {
-        if (value == 0) ptr_ = nullptr;
+        if (value == 0) store_ptr(nullptr);
         return *this;
     }
 
     IEC_ITF& operator=(std::nullptr_t) noexcept {
-        ptr_ = nullptr;
+        store_ptr(nullptr);
         return *this;
     }
 
@@ -138,7 +141,7 @@ public:
                   std::is_base_of<T, U>::value ||
                   std::is_base_of<U, T>::value>::type>
     bool operator==(const IEC_ITF<U>& other) const noexcept {
-        return ptr_ == other.get();
+        return load_ptr() == other.get();
     }
     template <typename U,
               typename = typename std::enable_if<
@@ -153,7 +156,7 @@ public:
               typename = typename std::enable_if<
                   std::is_integral<N>::value>::type>
     bool operator==(N value) const noexcept {
-        return value == 0 ? ptr_ == nullptr : false;
+        return value == 0 ? load_ptr() == nullptr : false;
     }
     template <typename N,
               typename = typename std::enable_if<
@@ -162,21 +165,37 @@ public:
         return !(*this == value);
     }
 
-    bool operator==(std::nullptr_t) const noexcept { return ptr_ == nullptr; }
-    bool operator!=(std::nullptr_t) const noexcept { return ptr_ != nullptr; }
+    bool operator==(std::nullptr_t) const noexcept { return load_ptr() == nullptr; }
+    bool operator!=(std::nullptr_t) const noexcept { return load_ptr() != nullptr; }
 
     /** Raw interface pointer; nullptr when unbound. */
-    T* get() const { return ptr_; }
+    T* get() const noexcept { return load_ptr(); }
 
     /** Dispatch access — guarded by get() != nullptr at call sites. */
-    T* operator->() const { return ptr_; }
+    T* operator->() const noexcept { return load_ptr(); }
 
     /** True when the reference is bound (one pointer compare). */
-    bool bound() const { return ptr_ != nullptr; }
+    bool bound() const noexcept { return load_ptr() != nullptr; }
 
-    explicit operator bool() const { return ptr_ != nullptr; }
+    explicit operator bool() const noexcept { return load_ptr() != nullptr; }
 
 private:
+    T* load_ptr() const noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        return __atomic_load_n(&ptr_, __ATOMIC_ACQUIRE);
+#else
+        return ptr_;
+#endif
+    }
+
+    void store_ptr(T* p) noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        __atomic_store_n(&ptr_, p, __ATOMIC_RELEASE);
+#else
+        ptr_ = p;
+#endif
+    }
+
     T* ptr_;
 };
 

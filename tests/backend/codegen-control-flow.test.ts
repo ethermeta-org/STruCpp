@@ -371,8 +371,9 @@ describe("Phase 3.2: FOR Statement Code Generation", () => {
       END_PROGRAM
     `);
     expect(result.success).toBe(true);
+    expect(result.cppCode).toContain("int64_t __for_cur_0 = static_cast<int64_t>(1);");
     expect(result.cppCode).toContain("const int64_t __for_end_0 = static_cast<int64_t>(10);");
-    expect(result.cppCode).toContain("for (; __for_cur_0 <= __for_end_0; ++__for_cur_0) {");
+    expect(result.cppCode).toContain("for (bool __for_go_0 = (__for_cur_0 <= __for_end_0); __for_go_0;");
     expect(result.cppCode).toContain("SUM = SUM + I;");
   });
 
@@ -386,7 +387,7 @@ describe("Phase 3.2: FOR Statement Code Generation", () => {
       END_PROGRAM
     `);
     expect(result.success).toBe(true);
-    expect(result.cppCode).toContain("for (; __for_cur_0 <= __for_end_0; __for_cur_0 += 2LL) {");
+    expect(result.cppCode).toContain("for (bool __for_go_0 = (__for_cur_0 <= __for_end_0); __for_go_0; __for_go_0 = (static_cast<uint64_t>(__for_end_0) - static_cast<uint64_t>(__for_cur_0) >= 2ULL)");
   });
 
   it("should generate descending FOR loop with negative step", () => {
@@ -399,7 +400,7 @@ describe("Phase 3.2: FOR Statement Code Generation", () => {
       END_PROGRAM
     `);
     expect(result.success).toBe(true);
-    expect(result.cppCode).toContain("for (; __for_cur_0 >= __for_end_0; __for_cur_0 += -1LL) {");
+    expect(result.cppCode).toContain("for (bool __for_go_0 = (__for_cur_0 >= __for_end_0); __for_go_0; __for_go_0 = (static_cast<uint64_t>(__for_cur_0) - static_cast<uint64_t>(__for_end_0) >= 1ULL)");
   });
 
   it("should generate FOR loop with expression bounds", () => {
@@ -413,7 +414,7 @@ describe("Phase 3.2: FOR Statement Code Generation", () => {
     `);
     expect(result.success).toBe(true);
     expect(result.cppCode).toContain("const int64_t __for_end_0 = static_cast<int64_t>(N);");
-    expect(result.cppCode).toContain("for (; __for_cur_0 <= __for_end_0; ++__for_cur_0) {");
+    expect(result.cppCode).toContain("for (bool __for_go_0 = (__for_cur_0 <= __for_end_0); __for_go_0;");
   });
 });
 
@@ -512,7 +513,7 @@ describe("Phase 3.2: EXIT Statement Code Generation", () => {
     `);
     expect(result.success).toBe(true);
     expect(result.cppCode).toContain("const int64_t __for_end_0 = static_cast<int64_t>(100);");
-    expect(result.cppCode).toContain("for (; __for_cur_0 <= __for_end_0; ++__for_cur_0) {");
+    expect(result.cppCode).toContain("for (bool __for_go_0 = (__for_cur_0 <= __for_end_0); __for_go_0;");
     expect(result.cppCode).toContain("if (SUM > 50) {");
     expect(result.cppCode).toContain("goto __strucpp_loop_exit_0;");
     expect(result.cppCode).toContain("__strucpp_loop_exit_0: ;");

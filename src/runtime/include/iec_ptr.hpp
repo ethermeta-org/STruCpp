@@ -38,12 +38,42 @@ template<typename T> class IECVar;
 template<typename T>
 class IEC_Ptr {
     void* ptr_;
+
+    void* load_ptr() const noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        return __atomic_load_n(&ptr_, __ATOMIC_ACQUIRE);
+#else
+        return ptr_;
+#endif
+    }
+
+    void store_ptr(void* p) noexcept {
+#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+        __atomic_store_n(&ptr_, p, __ATOMIC_RELEASE);
+#else
+        ptr_ = p;
+#endif
+    }
+
+    void* load_nonnull() const {
+        void* p = load_ptr();
+        if (!p) {
+#if STRUCPP_HAS_EXCEPTIONS
+            throw std::runtime_error("Null pointer dereference");
+#else
+            iec_runtime_fault(IecFault::NullReference);
+#endif
+        }
+        return p;
+    }
+
 public:
     using element_type = T;
 
     // Constructors
     IEC_Ptr() noexcept : ptr_(nullptr) {}
     IEC_Ptr(std::nullptr_t) noexcept : ptr_(nullptr) {}
+    IEC_Ptr(const IEC_Ptr& other) noexcept : ptr_(other.load_ptr()) {}
 
     // Construct from any raw pointer
     template<typename U>
@@ -59,22 +89,27 @@ public:
     explicit IEC_Ptr(std::uintptr_t addr) noexcept
         : ptr_(reinterpret_cast<void*>(addr)) {}
 
+    IEC_Ptr& operator=(const IEC_Ptr& other) noexcept {
+        store_ptr(other.load_ptr());
+        return *this;
+    }
+
     // Assignment from any raw pointer
     template<typename U>
     IEC_Ptr& operator=(U* p) noexcept {
-        ptr_ = const_cast<void*>(static_cast<const volatile void*>(p));
+        store_ptr(const_cast<void*>(static_cast<const volatile void*>(p)));
         return *this;
     }
 
     // Assignment from another IEC_Ptr (cross-type)
     template<typename U>
     IEC_Ptr& operator=(IEC_Ptr<U> other) noexcept {
-        ptr_ = other.get_void();
+        store_ptr(other.get_void());
         return *this;
     }
 
     IEC_Ptr& operator=(std::nullptr_t) noexcept {
-        ptr_ = nullptr;
+        store_ptr(nullptr);
         return *this;
     }
 
@@ -82,7 +117,7 @@ public:
     // __XWORD/ULINT from ADR()). The address is reinterpreted to the typed
     // pointer; the source integer carries a pointer-width value.
     IEC_Ptr& operator=(std::uintptr_t addr) noexcept {
-        ptr_ = reinterpret_cast<void*>(addr);
+        store_ptr(reinterpret_cast<void*>(addr));
         return *this;
     }
 
@@ -93,43 +128,36 @@ public:
     // (where there is no MMU to trap a null deref, so the unchecked access would
     // silently read/write address 0). Mirrors REF_TO's NullReferenceException.
     void __fault_if_null() const {
-        if (!ptr_) {
-#if STRUCPP_HAS_EXCEPTIONS
-            throw std::runtime_error("Null pointer dereference");
-#else
-            iec_runtime_fault(IecFault::NullReference);
-#endif
-        }
+        (void)load_nonnull();
     }
 
-    // Dereference (null-checked)
-    T& operator*() const { __fault_if_null(); return *static_cast<T*>(ptr_); }
-    T* operator->() const { __fault_if_null(); return static_cast<T*>(ptr_); }
+    // Dereference (single atomic load + null check — no TOCTOU)
+    T& operator*() const { return *static_cast<T*>(load_nonnull()); }
+    T* operator->() const { return static_cast<T*>(load_nonnull()); }
 
     // Subscript (pointer[n]) — null-checked base (the offset itself is
     // unbounded raw pointer arithmetic, as in C).
     T& operator[](std::ptrdiff_t n) const {
-        __fault_if_null();
-        return *(static_cast<T*>(ptr_) + n);
+        return *(static_cast<T*>(load_nonnull()) + n);
     }
 
     // Bounds-checked accessor used by codegen's subscript path. A POINTER TO has
     // no bounds metadata, so this matches operator[]: null-checked base with
     // unbounded raw pointer arithmetic (as in C).
     T& at(std::ptrdiff_t n) const {
-        __fault_if_null();
-        return *(static_cast<T*>(ptr_) + n);
+        return *(static_cast<T*>(load_nonnull()) + n);
     }
 
     // Raw access
-    T* get() const noexcept { return static_cast<T*>(ptr_); }
-    void* get_void() const noexcept { return ptr_; }
+    T* get() const noexcept { return static_cast<T*>(load_ptr()); }
+    void* get_void() const noexcept { return load_ptr(); }
 
     void* offset_ptr(std::ptrdiff_t n, bool subtract) const noexcept {
+        void* p = load_ptr();
         if (n == 0) {
-            return ptr_;
+            return p;
         }
-        const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ptr_);
+        const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(p);
         const std::uintptr_t delta = static_cast<std::uintptr_t>(n) * sizeof(T);
         return reinterpret_cast<void*>(subtract ? (base - delta) : (base + delta));
     }
@@ -160,36 +188,36 @@ public:
 
     template<typename N, std::enable_if_t<std::is_integral<N>::value, int> = 0>
     IEC_Ptr& operator+=(N n) noexcept {
-        ptr_ = offset_ptr(static_cast<std::ptrdiff_t>(n), false);
+        store_ptr(offset_ptr(static_cast<std::ptrdiff_t>(n), false));
         return *this;
     }
 
     template<typename N, std::enable_if_t<std::is_integral<N>::value, int> = 0>
     IEC_Ptr& operator-=(N n) noexcept {
-        ptr_ = offset_ptr(static_cast<std::ptrdiff_t>(n), true);
+        store_ptr(offset_ptr(static_cast<std::ptrdiff_t>(n), true));
         return *this;
     }
 
     // Pre/post increment/decrement
     IEC_Ptr& operator++() noexcept {
-        ptr_ = offset_ptr(1, false);
+        store_ptr(offset_ptr(1, false));
         return *this;
     }
 
     IEC_Ptr operator++(int) noexcept {
         IEC_Ptr tmp = *this;
-        ptr_ = offset_ptr(1, false);
+        store_ptr(offset_ptr(1, false));
         return tmp;
     }
 
     IEC_Ptr& operator--() noexcept {
-        ptr_ = offset_ptr(1, true);
+        store_ptr(offset_ptr(1, true));
         return *this;
     }
 
     IEC_Ptr operator--(int) noexcept {
         IEC_Ptr tmp = *this;
-        ptr_ = offset_ptr(1, true);
+        store_ptr(offset_ptr(1, true));
         return tmp;
     }
 
@@ -198,62 +226,62 @@ public:
     // Must NOT be implicit to avoid ambiguity with operator+ etc.
     // Use to_addr() for explicit conversion instead.
     uintptr_t to_addr() const noexcept {
-        return reinterpret_cast<uintptr_t>(ptr_);
+        return reinterpret_cast<uintptr_t>(load_ptr());
     }
 
     // Conversion to bool (for null checks)
-    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+    explicit operator bool() const noexcept { return load_ptr() != nullptr; }
 
     // Same-type comparison
-    bool operator==(IEC_Ptr other) const noexcept { return ptr_ == other.ptr_; }
-    bool operator!=(IEC_Ptr other) const noexcept { return ptr_ != other.ptr_; }
-    bool operator<(IEC_Ptr other) const noexcept { return ptr_ < other.ptr_; }
-    bool operator>(IEC_Ptr other) const noexcept { return ptr_ > other.ptr_; }
-    bool operator<=(IEC_Ptr other) const noexcept { return ptr_ <= other.ptr_; }
-    bool operator>=(IEC_Ptr other) const noexcept { return ptr_ >= other.ptr_; }
+    bool operator==(IEC_Ptr other) const noexcept { return load_ptr() == other.load_ptr(); }
+    bool operator!=(IEC_Ptr other) const noexcept { return load_ptr() != other.load_ptr(); }
+    bool operator<(IEC_Ptr other) const noexcept { return load_ptr() < other.load_ptr(); }
+    bool operator>(IEC_Ptr other) const noexcept { return load_ptr() > other.load_ptr(); }
+    bool operator<=(IEC_Ptr other) const noexcept { return load_ptr() <= other.load_ptr(); }
+    bool operator>=(IEC_Ptr other) const noexcept { return load_ptr() >= other.load_ptr(); }
 
     // Cross-type IEC_Ptr comparison
     template<typename U>
-    bool operator==(IEC_Ptr<U> other) const noexcept { return ptr_ == other.get_void(); }
+    bool operator==(IEC_Ptr<U> other) const noexcept { return load_ptr() == other.get_void(); }
     template<typename U>
-    bool operator!=(IEC_Ptr<U> other) const noexcept { return ptr_ != other.get_void(); }
+    bool operator!=(IEC_Ptr<U> other) const noexcept { return load_ptr() != other.get_void(); }
     template<typename U>
-    bool operator<(IEC_Ptr<U> other) const noexcept { return ptr_ < other.get_void(); }
+    bool operator<(IEC_Ptr<U> other) const noexcept { return load_ptr() < other.get_void(); }
     template<typename U>
-    bool operator>(IEC_Ptr<U> other) const noexcept { return ptr_ > other.get_void(); }
+    bool operator>(IEC_Ptr<U> other) const noexcept { return load_ptr() > other.get_void(); }
     template<typename U>
-    bool operator<=(IEC_Ptr<U> other) const noexcept { return ptr_ <= other.get_void(); }
+    bool operator<=(IEC_Ptr<U> other) const noexcept { return load_ptr() <= other.get_void(); }
     template<typename U>
-    bool operator>=(IEC_Ptr<U> other) const noexcept { return ptr_ >= other.get_void(); }
+    bool operator>=(IEC_Ptr<U> other) const noexcept { return load_ptr() >= other.get_void(); }
 
     // Comparison with nullptr
-    bool operator==(std::nullptr_t) const noexcept { return ptr_ == nullptr; }
-    bool operator!=(std::nullptr_t) const noexcept { return ptr_ != nullptr; }
+    bool operator==(std::nullptr_t) const noexcept { return load_ptr() == nullptr; }
+    bool operator!=(std::nullptr_t) const noexcept { return load_ptr() != nullptr; }
 
     // Comparison with IECVar<integer> (for CODESYS: PT < DWORD_END)
     template<typename U, std::enable_if_t<std::is_integral<U>::value, int> = 0>
     bool operator<(IECVar<U> other) const noexcept {
-        return reinterpret_cast<uintptr_t>(ptr_) < static_cast<uintptr_t>(other.get());
+        return reinterpret_cast<uintptr_t>(load_ptr()) < static_cast<uintptr_t>(other.get());
     }
     template<typename U, std::enable_if_t<std::is_integral<U>::value, int> = 0>
     bool operator>(IECVar<U> other) const noexcept {
-        return reinterpret_cast<uintptr_t>(ptr_) > static_cast<uintptr_t>(other.get());
+        return reinterpret_cast<uintptr_t>(load_ptr()) > static_cast<uintptr_t>(other.get());
     }
     template<typename U, std::enable_if_t<std::is_integral<U>::value, int> = 0>
     bool operator<=(IECVar<U> other) const noexcept {
-        return reinterpret_cast<uintptr_t>(ptr_) <= static_cast<uintptr_t>(other.get());
+        return reinterpret_cast<uintptr_t>(load_ptr()) <= static_cast<uintptr_t>(other.get());
     }
     template<typename U, std::enable_if_t<std::is_integral<U>::value, int> = 0>
     bool operator>=(IECVar<U> other) const noexcept {
-        return reinterpret_cast<uintptr_t>(ptr_) >= static_cast<uintptr_t>(other.get());
+        return reinterpret_cast<uintptr_t>(load_ptr()) >= static_cast<uintptr_t>(other.get());
     }
     template<typename U, std::enable_if_t<std::is_integral<U>::value, int> = 0>
     bool operator==(IECVar<U> other) const noexcept {
-        return reinterpret_cast<uintptr_t>(ptr_) == static_cast<uintptr_t>(other.get());
+        return reinterpret_cast<uintptr_t>(load_ptr()) == static_cast<uintptr_t>(other.get());
     }
     template<typename U, std::enable_if_t<std::is_integral<U>::value, int> = 0>
     bool operator!=(IECVar<U> other) const noexcept {
-        return reinterpret_cast<uintptr_t>(ptr_) != static_cast<uintptr_t>(other.get());
+        return reinterpret_cast<uintptr_t>(load_ptr()) != static_cast<uintptr_t>(other.get());
     }
 };
 

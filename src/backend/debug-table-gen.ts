@@ -1159,7 +1159,7 @@ export function generateDebugTable(
   // editor's `buildGlobalDebugPath()` returns `name.toUpperCase()` and
   // OPC-UA `GVL:foo` references resolve against the same key.
   // C++ expression is `${name}.value`: each global is emitted as a file-scope
-  // `inline GlobalVar<V>` singleton (value + per-global mutex), so `.value`
+  // `inline GlobalVar<V>` singleton (lock-free atomic wrapper), so `.value`
   // reaches the underlying IEC storage the debugger reads/writes directly —
   // no configuration-instance prefix (see codegen.ts emitFileScopeGlobals,
   // iec_global.hpp).
@@ -1175,12 +1175,7 @@ export function generateDebugTable(
         const cppExpr = block.isConstant
           ? `::${projectNs}::${varName}`
           : `::${projectNs}::${varName}.value`;
-        visitTypeRef(
-          key,
-          cppExpr,
-          decl.type,
-          applyBlockFlags(0, block),
-        );
+        visitTypeRef(key, cppExpr, decl.type, applyBlockFlags(0, block));
       }
     }
   }

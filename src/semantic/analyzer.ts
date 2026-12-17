@@ -3918,6 +3918,12 @@ export class SemanticAnalyzer {
         case "RefAssignStatement":
           this.checkExpressionForUndeclaredVars(stmt.target, scope, ctx);
           this.checkExpressionForUndeclaredVars(stmt.source, scope, ctx);
+          this.rejectAddressOfConstant(
+            stmt.source,
+            "REF=",
+            scope,
+            stmt.sourceSpan,
+          );
           break;
         case "FunctionCallStatement":
           this.checkExpressionForUndeclaredVars(stmt.call, scope, ctx);
@@ -4226,14 +4232,17 @@ export class SemanticAnalyzer {
       inner = inner.expression;
     }
     if (inner.kind !== "VariableExpression" || inner.isDereference) return;
-    const sym = scope.lookup(inner.name);
+    const lookupName =
+      inner.name.toUpperCase() === "THIS" && inner.fieldAccess.length > 0
+        ? inner.fieldAccess[0]!
+        : inner.name;
+    const sym = scope.lookup(lookupName);
     if (sym?.kind === "constant") {
-      this.addError(
-        `Cannot take address of CONSTANT '${inner.name}' with ${op}()`,
-        span.startLine,
-        span.startCol,
-        span.file,
-      );
+      const msg =
+        op === "REF="
+          ? `Cannot bind REF= to CONSTANT '${lookupName}'`
+          : `Cannot take address of CONSTANT '${lookupName}' with ${op}()`;
+      this.addError(msg, span.startLine, span.startCol, span.file);
     }
   }
 

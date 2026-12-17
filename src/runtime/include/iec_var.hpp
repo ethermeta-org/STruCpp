@@ -132,6 +132,7 @@ constexpr inline T iec_checked_mod_val(T a, T b, std::false_type /*unsigned*/) {
 }
 
 #if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
+#define STRUCPP_THREADED_CONSTEXPR
 typedef uint8_t  atomic_u8_t  __attribute__((__may_alias__));
 typedef uint16_t atomic_u16_t __attribute__((__may_alias__));
 typedef uint32_t atomic_u32_t __attribute__((__may_alias__));
@@ -207,7 +208,7 @@ template<typename T>
 inline void atomic_write_bit_impl(T& slot, unsigned bit, bool bit_val, std::true_type) noexcept {
     if (bit >= sizeof(T) * 8u) return;
     using U = typename atomic_uint_for<sizeof(T)>::type;
-    const U mask = static_cast<U>(U{1} << bit);
+    const U mask = static_cast<U>(uint64_t{1} << bit);
     if (bit_val) {
         __atomic_fetch_or(reinterpret_cast<U*>(&slot), mask, __ATOMIC_ACQ_REL);
     } else {
@@ -224,19 +225,46 @@ inline void atomic_write_bit_scalar(T& slot, unsigned bit, bool bit_val) noexcep
         std::is_integral<T>::value && !std::is_same<T, bool>::value && is_atomic_scalar<T>::value>;
     atomic_write_bit_impl(slot, bit, bit_val, CanBit{});
 }
-#endif
+#else
+#define STRUCPP_THREADED_CONSTEXPR constexpr
+
+template<typename T>
+constexpr inline T atomic_load_scalar(const T& slot) noexcept {
+    return slot;
+}
+
+template<typename T>
+inline void atomic_store_scalar(T& slot, T v) noexcept {
+    slot = v;
+}
+
+constexpr inline bool atomic_load_bool(const bool& flag) noexcept {
+    return flag;
+}
+
+inline void atomic_store_bool(bool& flag, bool v) noexcept {
+    flag = v;
+}
 
 template<typename T>
 inline void plain_write_bit_impl(T& slot, unsigned bit, bool bit_val, std::true_type) noexcept {
     if (bit >= sizeof(T) * 8u) return;
     using U = typename std::make_unsigned<T>::type;
-    const U mask = static_cast<U>(U{1} << bit);
+    const U mask = static_cast<U>(uint64_t{1} << bit);
     const U cur = static_cast<U>(slot);
     slot = static_cast<T>(bit_val ? (cur | mask) : (cur & static_cast<U>(~mask)));
 }
 
 template<typename T>
 inline void plain_write_bit_impl(T&, unsigned, bool, std::false_type) noexcept {}
+
+template<typename T>
+inline void atomic_write_bit_scalar(T& slot, unsigned bit, bool bit_val) noexcept {
+    using IsInt = std::integral_constant<bool,
+        std::is_integral<T>::value && !std::is_same<T, bool>::value>;
+    plain_write_bit_impl(slot, bit, bit_val, IsInt{});
+}
+#endif
 
 }  // namespace detail
 
@@ -325,7 +353,10 @@ public:
      * Returns the forced value if forcing is active, otherwise the normal value.
      */
     T get() const noexcept {
-        return STRUCPP_FORCED(forced_) ? forced_value_ : value_;
+        if (STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
+            return detail::atomic_load_scalar(forced_value_);
+        }
+        return detail::atomic_load_scalar(value_);
     }
 
     /**
@@ -334,8 +365,8 @@ public:
      * value; readers that must observe the force use get() or read_ptr().
      */
     void set(T v) noexcept {
-        if (!STRUCPP_FORCED(forced_)) {
-            value_ = v;
+        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
+            detail::atomic_store_scalar(value_, v);
         }
     }
 
@@ -344,11 +375,7 @@ public:
      * Useful for debugging to see what the program would have set.
      */
     T get_underlying() const noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         return detail::atomic_load_scalar(value_);
-#else
-        return value_;
-#endif
     }
 
     /**
@@ -358,39 +385,18 @@ public:
      * 24-byte IECVar<LREAL> wrapper as a single 8-byte object).
      */
     T atomic_get() const noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
-        if (STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
-            return detail::atomic_load_scalar(forced_value_);
-        }
-        return detail::atomic_load_scalar(value_);
-#else
         return get();
-#endif
     }
 
     void atomic_set(T v) noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
-        if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
-            detail::atomic_store_scalar(value_, v);
-        }
-#else
         set(v);
-#endif
     }
 
     /** Atomic single-bit update on integral globals under STRUCPP_THREADED. */
     void atomic_write_bit(unsigned bit, bool bit_val) noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         if (!STRUCPP_FORCED(detail::atomic_load_bool(forced_))) {
             detail::atomic_write_bit_scalar(value_, bit, bit_val);
         }
-#else
-        if (!STRUCPP_FORCED(forced_)) {
-            using IsInt = std::integral_constant<bool,
-                std::is_integral<T>::value && !std::is_same<T, bool>::value>;
-            detail::plain_write_bit_impl(value_, bit, bit_val, IsInt{});
-        }
-#endif
     }
 
     // =========================================================================
@@ -405,46 +411,29 @@ public:
      * or read_ptr(), not raw_ptr().
      */
     void force(T v) noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         detail::atomic_store_scalar(forced_value_, v);
         detail::atomic_store_bool(forced_, true);
-#else
-        forced_value_ = v;
-        forced_ = true;
-#endif
     }
 
     /**
      * Remove forcing and return to normal operation.
      */
     void unforce() noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         detail::atomic_store_bool(forced_, false);
-#else
-        forced_ = false;
-#endif
     }
 
     /**
      * Check if the variable is currently forced.
      */
     bool is_forced() const noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         return detail::atomic_load_bool(forced_);
-#else
-        return forced_;
-#endif
     }
 
     /**
      * Get the forced value (only valid if is_forced() is true).
      */
     T get_forced_value() const noexcept {
-#if defined(STRUCPP_THREADED) && (defined(__GNUC__) || defined(__clang__))
         return detail::atomic_load_scalar(forced_value_);
-#else
-        return forced_value_;
-#endif
     }
 
     // =========================================================================

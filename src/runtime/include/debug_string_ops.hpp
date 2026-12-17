@@ -60,11 +60,12 @@ template <std::size_t N>
 struct StringOps {
     static void read(const void* p, uint8_t* dest) noexcept {
         const auto* var = static_cast<const IECStringVar<N>*>(p);
-        const std::size_t actual_len = var->length();
+        const auto snap = var->get();
+        const std::size_t actual_len = snap.length();
         const uint8_t wire_len =
             static_cast<uint8_t>(actual_len < DEBUG_STRING_CAP ? actual_len : DEBUG_STRING_CAP);
         dest[0] = wire_len;
-        if (wire_len > 0) std::memcpy(dest + 1, var->c_str(), wire_len);
+        if (wire_len > 0) std::memcpy(dest + 1, snap.c_str(), wire_len);
         if (wire_len < DEBUG_STRING_CAP) std::memset(dest + 1 + wire_len, 0, DEBUG_STRING_CAP - wire_len);
     }
 
@@ -98,11 +99,12 @@ template <std::size_t N>
 struct WStringOps {
     static void read(const void* p, uint8_t* dest) noexcept {
         const auto* var = static_cast<const IECWStringVar<N>*>(p);
-        const std::size_t actual_len = var->length();
+        const auto snap = var->get();
+        const std::size_t actual_len = snap.length();
         const uint8_t wire_len =
             static_cast<uint8_t>(actual_len < DEBUG_STRING_CAP ? actual_len : DEBUG_STRING_CAP);
         dest[0] = wire_len;
-        const char16_t* src = var->c_str();
+        const char16_t* src = snap.c_str();
         for (uint8_t i = 0; i < wire_len; ++i) {
             dest[1 + i * 2] = static_cast<uint8_t>(src[i] & 0xFF);
             dest[1 + i * 2 + 1] = static_cast<uint8_t>((src[i] >> 8) & 0xFF);
