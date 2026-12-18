@@ -78,6 +78,12 @@ describe("instruction line map", () => {
     expect(result.cppCode).toContain("plc_debug_frame_leave");
     expect(result.cppCode).toContain("uc_plc_debug_frame{1u, 1u}");
     expect(result.cppCode).toContain("uc_plc_debug_frame{0u, 5u}");
+    // 18/01 Flow Control post-statement probes: emitted after assign/call, never after IF or RETURN.
+    expect(result.cppCode).toContain(`::plc_debug_probe(${main[0]!.instructionId}u | 0x80000000u);`);
+    expect(result.cppCode).not.toContain(`::plc_debug_probe(${main[1]!.instructionId}u | 0x80000000u);`);
+    expect(result.cppCode).toContain(`::plc_debug_probe(${main[2]!.instructionId}u | 0x80000000u);`);
+    expect(result.cppCode).not.toContain(`::plc_debug_probe(${main[3]!.instructionId}u | 0x80000000u);`);
+    expect(result.cppCode).toContain(`::plc_debug_probe(${callee[0]!.instructionId}u | 0x80000000u);`);
   });
 
   it("fails the compile when the instruction id space is exhausted", () => {

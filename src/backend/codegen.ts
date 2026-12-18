@@ -1809,9 +1809,12 @@ export class CodeGenerator {
    * One probe per executable statement when the engineering switch is on.
    * Production compiles return before any id is allocated.
    */
-  private emitStatementProbe(stmt: Statement, indent: string): void {
+  private emitStatementProbe(
+    stmt: Statement,
+    indent: string,
+  ): number | undefined {
     if (!this.options.emitDebugProbes || stmt.kind === "AssertCall") {
-      return;
+      return undefined;
     }
     const file = stmt.sourceSpan.file || this.options.fileName;
     const line = stmt.sourceSpan.startLine;
@@ -1838,6 +1841,7 @@ export class CodeGenerator {
       pou_id: this.currentPouId,
     });
     this.emit(`${indent}::plc_debug_probe(${instructionId}u);`);
+    return instructionId;
   }
 
   /**
@@ -4031,7 +4035,7 @@ export class CodeGenerator {
 
   private generateStatementBody(stmt: Statement, indent: string): void {
     this.currentStatementIndent = indent;
-    this.emitStatementProbe(stmt, indent);
+    const probeInstructionId = this.emitStatementProbe(stmt, indent);
     this.emitLineDirective(stmt.sourceSpan.startLine);
     const cppStartLine = this.currentLine;
     // Compound statements handle their own line mappings internally
@@ -4138,6 +4142,18 @@ export class CodeGenerator {
           `Unhandled statement kind: ${(_exhaustive as Statement).kind}`,
         );
       }
+    }
+    if (
+      probeInstructionId !== undefined &&
+      !isCompound &&
+      stmt.kind !== "ContinueStatement" &&
+      stmt.kind !== "ExitStatement" &&
+      stmt.kind !== "ReturnStatement" &&
+      stmt.kind !== "AssertCall"
+    ) {
+      this.emit(
+        `${indent}::plc_debug_probe(${probeInstructionId}u | 0x80000000u);`,
+      );
     }
     if (!isCompound) {
       this.recordLineMapping(stmt.sourceSpan.startLine, cppStartLine);
